@@ -20,7 +20,6 @@ public final class SetupManager: ObservableObject {
     @Published public var outputDirectory: String
     @Published public var modelsDirectory: String
     @Published public var hfToken: String
-    @Published public var selectedModelId: String
 
     public let profile: SystemProfile = .current
 
@@ -84,8 +83,6 @@ public final class SetupManager: ObservableObject {
         self.modelsDirectory = (savedModels?.isEmpty ?? true) ? Self.defaultModelsDirectory.path : savedModels!
 
         self.hfToken = UserDefaults.standard.string(forKey: "hfToken") ?? ""
-
-        self.selectedModelId = ModelCatalog.defaultModelId
 
         self.checkStatus()
     }

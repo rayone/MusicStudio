@@ -2959,8 +2959,8 @@ def cmd_loras(args: argparse.Namespace) -> int:
         elif args.lora_command == "install":
             result = music_loras.install(DEFAULT_HOME, family=args.family, file=args.file,
                                          name=args.name, catalog_id=args.catalog)
-        elif args.lora_command == "install-particle-pack":
-            result = music_loras.install_particle_pack(DEFAULT_HOME, args.family)
+        elif args.lora_command == "install-pack":
+            result = music_loras.install_family_pack(DEFAULT_HOME, args.family)
         else:
             result = music_loras.remove(DEFAULT_HOME, args.id)
         print(json.dumps(result, ensure_ascii=False))
@@ -3788,9 +3788,9 @@ def build_parser() -> argparse.ArgumentParser:
     lora_install.add_argument("--name")
     lora_install.add_argument("--catalog")
     lora_install.set_defaults(func=cmd_loras)
-    particle_pack = lora_sub.add_parser("install-particle-pack")
-    particle_pack.add_argument("--family", choices=music_loras.FAMILIES, required=True)
-    particle_pack.set_defaults(func=cmd_loras)
+    lora_pack = lora_sub.add_parser("install-pack")
+    lora_pack.add_argument("--family", choices=music_loras.FAMILIES, required=True)
+    lora_pack.set_defaults(func=cmd_loras)
     lora_remove = lora_sub.add_parser("remove")
     lora_remove.add_argument("id")
     lora_remove.set_defaults(func=cmd_loras)

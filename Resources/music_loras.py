@@ -137,10 +137,10 @@ def install(home, *, family=None, file=None, name=None, catalog_id=None):
         return metadata
 
 
-def install_particle_pack(home, family):
-    entries = [row for row in catalog() if row['family'] == family and row.get('pack') == 'particle']
+def install_family_pack(home, family):
+    entries = [row for row in catalog() if row['family'] == family]
     if not entries:
-        raise ValueError(f'No Particle Effects pack for {family}')
+        raise ValueError(f'No LoRA pack for {family}')
     return [install(home, catalog_id=row['catalog_id']) for row in entries]
 
 

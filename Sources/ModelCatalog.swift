@@ -50,12 +50,27 @@ public struct ModelDefinition: Identifiable, Hashable {
     public let size_gb: Double
     public let recommended_min_ram_gb: Int
     public let recommended: Bool
-    /// A file in the weights folder that proves the download; `config.json` when unset.
+    /// The variant-specific weights file, if the repository holds multiple precisions.
     public let required_file: String?
 
     public var isAvailableLocally: Bool {
-        FileManager.default.fileExists(
-            atPath: localPathURL.appendingPathComponent(required_file ?? "config.json").path)
+        let fm = FileManager.default
+        let folder = localPathURL
+        if let required_file {
+            return fm.fileExists(atPath: folder.appendingPathComponent(required_file).path)
+        }
+        guard fm.fileExists(atPath: folder.appendingPathComponent("config.json").path) else { return false }
+        let index = folder.appendingPathComponent("model.safetensors.index.json")
+        if fm.fileExists(atPath: index.path) {
+            struct Index: Decodable { let weight_map: [String: String] }
+            guard let data = try? Data(contentsOf: index),
+                  let weights = try? JSONDecoder().decode(Index.self, from: data),
+                  !weights.weight_map.isEmpty else { return false }
+            return Set(weights.weight_map.values).allSatisfy {
+                fm.fileExists(atPath: folder.appendingPathComponent($0).path)
+            }
+        }
+        return fm.fileExists(atPath: folder.appendingPathComponent("model.safetensors").path)
     }
 
     public var localPathURL: URL {
@@ -98,10 +113,5 @@ public enum ModelCatalog {
         let fitting = candidates.filter { Double($0.recommended_min_ram_gb) <= profile.physicalMemoryGB }
         return fitting.max { $0.recommended_min_ram_gb < $1.recommended_min_ram_gb }
             ?? candidates.min { $0.recommended_min_ram_gb < $1.recommended_min_ram_gb }
-    }
-
-    /// The model a fresh install starts on: the primary engine's recommended variant.
-    public static var defaultModelId: String {
-        recommendedModel(for: .primary)?.id ?? bundledModels.first?.id ?? ""
     }
 }

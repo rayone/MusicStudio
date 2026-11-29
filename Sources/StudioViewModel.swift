@@ -15,12 +15,10 @@ public class StudioViewModel: ObservableObject {
     public let studioScript: String
 
     // MARK: - Model Selection & Visibility Configuration
-    @Published public var selectedModel: String = ModelCatalog.defaultModelId
+    @Published public var selectedModel: String = ""
     @Published public var selectedModelFamily: ModelFamily = .primary
     @Published public var availableModels: [String] = []
     @Published public var modelNames: [String: String] = [:]
-    @Published public var unavailableModels: Set<String> = []
-    @Published public var modelReasons: [String: String] = [:]
     @Published var musicLoRAs: [MusicLoRAEntry] = []
     @Published var selectedMusicLoRA: MusicLoRAUse?
     @Published var selectedParticle: MusicLoRAUse?
@@ -455,7 +453,7 @@ Sound of the future rolling through the land
     }
 
     // Generation Defaults Preferences
-    @Published public var defaultModelId: String = ModelCatalog.defaultModelId {
+    @Published public var defaultModelId: String = "" {
         didSet { UserDefaults.standard.set(defaultModelId, forKey: "defaultModelId") }
     }
     @Published public var defaultDuration: Double = 180.0 {
@@ -581,7 +579,6 @@ Sound of the future rolling through the land
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &netAudioCancellables)
 
-        self.refreshModels()
         self.loadTemplates()
         self.refreshLyrics()
 
@@ -621,23 +618,9 @@ Sound of the future rolling through the land
             self.selectedTab = tab
         }
 
-        // Load Generation Defaults
-        // Load Generation Defaults & Last Selected Model
-        if let lastModel = UserDefaults.standard.string(forKey: "lastSelectedModel"), !lastModel.isEmpty {
-            self.selectedModel = lastModel
-            if let def = ModelCatalog.model(withId: lastModel) {
-                self.selectedModelFamily = def.family
-            }
-        } else if let savedModel = UserDefaults.standard.string(forKey: "defaultModelId"), !savedModel.isEmpty {
-            self.defaultModelId = savedModel
-            self.selectedModel = savedModel
-            if let def = ModelCatalog.model(withId: savedModel) {
-                self.selectedModelFamily = def.family
-            }
-        }
-        if let savedModel = UserDefaults.standard.string(forKey: "defaultModelId"), !savedModel.isEmpty {
-            self.defaultModelId = savedModel
-        }
+        selectedModel = UserDefaults.standard.string(forKey: "lastSelectedModel") ?? ""
+        defaultModelId = UserDefaults.standard.string(forKey: "defaultModelId") ?? ""
+        refreshModels()
         let savedDuration = UserDefaults.standard.double(forKey: "defaultDuration")
         if savedDuration > 0 {
             self.defaultDuration = savedDuration
@@ -736,6 +719,7 @@ Sound of the future rolling through the land
     /// `takes` is the full revision list for the song id (already grouped by the caller).
     public func queueAllTakes(songId: String, title: String, takes: [Int]) {
         guard !takes.isEmpty else { return }
+        guard requireDownloadedModel(selectedModel) else { return }
         guard let adapters = adapterSnapshot() else { return }
 
         let runModel = selectedModel
@@ -827,6 +811,7 @@ Sound of the future rolling through the land
     /// "queue all same-titled takes" both pass their distinct ids here.
     public func queueSongs(_ items: [(id: String, revision: Int, title: String)], label: String) {
         guard !items.isEmpty else { return }
+        guard requireDownloadedModel(selectedModel) else { return }
         guard let adapters = adapterSnapshot() else { return }
         // Mark them queued immediately so a second click cannot queue them twice.
         let keys = Set(items.map { "\($0.id):\($0.revision)" })
@@ -918,7 +903,7 @@ Sound of the future rolling through the land
 
     // MARK: - Defaults & Layout Actions
     public func applyGenerationDefaultsToCurrentSession() {
-        if !defaultModelId.isEmpty && (availableModels.contains(defaultModelId) || ModelCatalog.model(withId: defaultModelId) != nil) {
+        if availableModels.contains(defaultModelId) {
             selectModel(id: defaultModelId)
         }
         self.duration = defaultDuration
@@ -932,7 +917,7 @@ Sound of the future rolling through the land
     }
 
     public func resetGenerationDefaultsToFactory() {
-        self.defaultModelId = ModelCatalog.defaultModelId
+        self.defaultModelId = availableModels.first ?? ""
         self.defaultDuration = 180.0
         self.defaultOutputFormat = .mp3
         self.defaultBatchCount = 1
@@ -970,6 +955,7 @@ Sound of the future rolling through the land
         resetLayoutDefaultsToFactory()
         UserDefaults.standard.removeObject(forKey: "outputDirectory")
         UserDefaults.standard.removeObject(forKey: "modelsDirectory")
+        refreshModels()
         UserDefaults.standard.removeObject(forKey: "hfToken")
         UserDefaults.standard.removeObject(forKey: "songwriterAPIBaseURL")
         UserDefaults.standard.removeObject(forKey: "songwriterAPIToken")
@@ -987,6 +973,7 @@ Sound of the future rolling through the land
 
     // MARK: - Model Configuration
     public func selectModel(id: String) {
+        guard requireDownloadedModel(id) else { return }
         if let family = ModelFamily.of(modelId: id), family != selectedModelFamily {
             selectedMusicLoRA = nil
             selectedParticle = nil
@@ -1097,25 +1084,31 @@ Sound of the future rolling through the land
 
     public func refreshModels() {
         let bundled = ModelCatalog.bundledModels
-        let locallyMissing = Set(bundled.compactMap { $0.isAvailableLocally ? nil : $0.id })
-        self.availableModels = bundled.map(\.id)
-        self.modelNames = Dictionary(uniqueKeysWithValues: bundled.map { ($0.id, $0.name) })
-        self.unavailableModels = []
-        self.modelReasons = Dictionary(uniqueKeysWithValues: locallyMissing.map { ($0, "Weights not yet downloaded to disk") })
-
-        if selectedModel.isEmpty {
-            if let last = UserDefaults.standard.string(forKey: "lastSelectedModel"), !last.isEmpty {
-                self.selectedModel = last
-            } else if let def = UserDefaults.standard.string(forKey: "defaultModelId"), !def.isEmpty {
-                self.selectedModel = def
+        availableModels = bundled.filter(\.isAvailableLocally).map(\.id)
+        modelNames = Dictionary(uniqueKeysWithValues: bundled.map { ($0.id, $0.name) })
+        let fallback = availableModels.first ?? ""
+        if !availableModels.contains(defaultModelId) { defaultModelId = fallback }
+        if !availableModels.contains(selectedModel) {
+            if defaultModelId.isEmpty {
+                selectedModel = ""
+                selectedModelFamily = .primary
+                selectedMusicLoRA = nil
+                selectedParticle = nil
             } else {
-                self.selectedModel = ModelCatalog.recommendedModel(for: selectedModelFamily)?.id ?? ModelCatalog.defaultModelId
+                selectModel(id: defaultModelId)
             }
-        }
-        if let selected = ModelCatalog.model(withId: self.selectedModel) {
-            self.selectedModelFamily = selected.family
+        } else if let family = ModelFamily.of(modelId: selectedModel) {
+            selectedModelFamily = family
         }
         updatePreClickEta()
+    }
+
+    private func requireDownloadedModel(_ id: String) -> Bool {
+        guard ModelCatalog.model(withId: id)?.isAvailableLocally == true else {
+            statusText = "Download the model in Settings → Models & Weights first."
+            return false
+        }
+        return true
     }
 
     /// Estimate from the engine manifest's measured rate, used before this Mac has history.
@@ -1600,6 +1593,7 @@ Sound of the future rolling through the land
     /// Every request enters the managed queue. Green means go: when idle or paused this
     /// resumes processing after enqueue; while active it appends behind the running item.
     public func addToQueue() {
+        guard requireDownloadedModel(selectedModel) else { return }
         let shouldStart = !isGenerating
         if isQueuePaused { setQueuePaused(false) }
         enqueueCurrentParams(startWorker: shouldStart)
@@ -2053,12 +2047,8 @@ Sound of the future rolling through the land
     /// Repopulate the entire Create tab from a rendered track's stored metadata + sidecar files.
     /// Selecting a song in the media player restores its caption, lyrics, seed, model, params, and ABC score.
     public func loadFromHistory(_ item: GenerationHistoryItem) {
-        // Model family + selection
-        if !item.model.isEmpty, ModelCatalog.model(withId: item.model) != nil {
-            selectModel(id: item.model)
-        } else if let family = ModelFamily.of(modelId: item.model) {
-            selectedModelFamily = family
-        }
+        guard requireDownloadedModel(item.model) else { return }
+        selectModel(id: item.model)
         selectedMusicLoRA = item.lora
         selectedParticle = item.particle
 

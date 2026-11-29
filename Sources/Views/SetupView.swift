@@ -45,8 +45,8 @@ public struct SetupView: View {
                         // Storage & Paths Card
                         storageConfigurationCard
 
-                        // HuggingFace & Model Selection Card
-                        modelSelectionCard
+                        // Hugging Face download credentials
+                        huggingFaceCard
 
                         // Progress & Action Bar
                         actionSection
@@ -117,15 +117,10 @@ public struct SetupView: View {
                     .foregroundColor(Theme.yellow)
                     .font(.system(size: 14))
                     .padding(.top, 2)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(setupManager.profile.recommendationBadge(for: .primary))
-                        .font(Theme.bodyBold)
-                        .foregroundColor(Theme.fg)
-                    Text(setupManager.profile.tierNotes)
-                        .font(Theme.small)
-                        .foregroundColor(Theme.comment)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text(setupManager.profile.tierNotes)
+                    .font(Theme.small)
+                    .foregroundColor(Theme.comment)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(12)
             .background(Theme.yellow.opacity(0.1))
@@ -205,36 +200,19 @@ public struct SetupView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.border, lineWidth: 1))
     }
 
-    // MARK: - Model Selection & HuggingFace Card
-    private var modelSelectionCard: some View {
+    // MARK: - Hugging Face
+    private var huggingFaceCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Image(systemName: "arrow.down.circle")
                     .foregroundColor(Theme.green)
-                Text("Model Selection & HuggingFace")
+                Text("Hugging Face")
                     .font(Theme.bodyBold)
                     .foregroundColor(Theme.fg)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Primary Initial Model")
-                    .font(Theme.smallMedium)
-                    .foregroundColor(Theme.fgDark)
-
-                Picker("", selection: $setupManager.selectedModelId) {
-                    ForEach(ModelCatalog.bundledModels) { m in
-                        HStack {
-                            Text(m.name)
-                            Spacer()
-                            Text(String(format: "%.1f GB (min %d GB RAM)", m.size_gb, m.recommended_min_ram_gb))
-                                .font(Theme.mono)
-                                .foregroundColor(Theme.comment)
-                        }
-                        .tag(m.id)
-                    }
-                }
-                .labelsHidden()
-            }
+            Text("Download models after setup in Settings → Models & Weights.")
+                .font(Theme.small).foregroundColor(Theme.comment)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("HuggingFace User Access Token (Optional)")

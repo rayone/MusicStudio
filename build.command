@@ -259,4 +259,4 @@ if [ "$RELEASE" -eq 1 ]; then
 fi
 
 echo -e "${BLUE}    Run it: open /Applications/${APP_NAME}${NC}"
-echo -e "${BLUE}    First launch downloads Python deps and models (network required).${NC}"
+echo -e "${BLUE}    First launch sets up Python. Download models in Settings > Models & Weights.${NC}"

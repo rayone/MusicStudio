@@ -728,46 +728,37 @@ struct ModelsSettingsSection: View {
                     }
                     if EngineCatalog.spec(for: family)?.engine.lora_stages != nil {
                         Divider()
-                        ParticlePackView(vm: vm, family: family)
+                        let adapters = vm.musicLoRAs.filter { $0.family == family.rawValue }
+                        let bundled = adapters.filter { $0.catalog_id != nil }
+                        let missing = bundled.filter { !$0.installed || $0.error != nil }
                         HStack {
                             Text("LoRAs").font(Theme.smallBold)
                             Spacer()
                             if vm.musicLoRABusy { ProgressView().controlSize(.small) }
+                            if !missing.isEmpty {
+                                let bytes = missing.compactMap(\.bytes).reduce(0, +)
+                                let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+                                Button("Download LoRA Pack (\(size))") {
+                                    vm.changeMusicLoRA(["install-pack", "--family", family.rawValue])
+                                }
+                                .disabled(vm.musicLoRABusy)
+                            }
                             Button("Import .safetensors…") { vm.importMusicLoRA(family: family) }
                                 .disabled(vm.musicLoRABusy)
+                        }
+                        if !bundled.isEmpty {
+                            Text("\(bundled.count - missing.count) of \(bundled.count) bundled adapters installed, including Particle Effects.")
+                                .font(Theme.small).foregroundColor(Theme.comment)
                         }
                         if let error = vm.musicLoRAError, !error.isEmpty {
                             Text(error).font(Theme.small).foregroundColor(Theme.red)
                         }
-                        ForEach(vm.musicLoRAs.filter { $0.family == family.rawValue && $0.pack == nil }) { entry in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(entry.name).font(Theme.smallBold)
-                                    Spacer()
-                                    if entry.installed {
-                                        Button("Remove…") {
-                                            let alert = NSAlert()
-                                            alert.messageText = "Remove \(entry.name)?"
-                                            alert.informativeText = "This removes the local copy. Queued takes that use it will fail unless it is reinstalled before they run."
-                                            alert.addButton(withTitle: "Remove")
-                                            alert.addButton(withTitle: "Cancel")
-                                            if alert.runModal() == .alertFirstButtonReturn {
-                                                vm.changeMusicLoRA(["remove", entry.id], removedID: entry.id)
-                                            }
-                                        }.disabled(vm.musicLoRABusy)
-                                    } else if let catalogID = entry.catalog_id {
-                                        Button("Download") { vm.changeMusicLoRA(["install", "--catalog", catalogID]) }
-                                            .disabled(vm.musicLoRABusy || entry.error != nil)
-                                    }
+                        let installed = adapters.filter(\.installed)
+                        if !installed.isEmpty {
+                            DisclosureGroup("Manage installed LoRAs") {
+                                ForEach(installed) { entry in
+                                    installedAdapterRow(entry)
                                 }
-                                Text("\((entry.stages ?? []).joined(separator: ", ")) • \(entry.bytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "Unknown size") • \(entry.license ?? "Adapter license not provided")")
-                                    .font(Theme.small).foregroundColor(Theme.comment)
-                                if let source = entry.source,
-                                   let url = URL(string: "https://huggingface.co/\(source.repo)/tree/\(source.revision)") {
-                                    Link(source.repo, destination: url).font(Theme.small)
-                                }
-                                if let hint = entry.prompt_hint { Text(hint).font(Theme.small).foregroundColor(Theme.comment) }
-                                if let error = entry.error { Text(error).font(Theme.small).foregroundColor(Theme.red) }
                             }
                         }
                     }
@@ -777,6 +768,35 @@ struct ModelsSettingsSection: View {
                 .cornerRadius(8)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border.opacity(0.6), lineWidth: 1))
             }
+        }
+    }
+
+    private func installedAdapterRow(_ entry: MusicLoRAEntry) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(entry.name).font(Theme.smallBold)
+                Spacer()
+                Button("Remove…") {
+                    let alert = NSAlert()
+                    alert.messageText = "Remove \(entry.name)?"
+                    alert.informativeText = "Queued takes using it will fail unless you reinstall it before they run."
+                    alert.addButton(withTitle: "Remove")
+                    alert.addButton(withTitle: "Cancel")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        vm.changeMusicLoRA(["remove", entry.id], removedID: entry.id)
+                    }
+                }
+                .disabled(vm.musicLoRABusy)
+            }
+            let size = entry.bytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "Unknown size"
+            Text("\((entry.stages ?? []).joined(separator: ", ")) • \(size) • \(entry.license ?? "Adapter license not provided")")
+                .font(Theme.small).foregroundColor(Theme.comment)
+            if let source = entry.source,
+               let url = URL(string: "https://huggingface.co/\(source.repo)/tree/\(source.revision)") {
+                Link(source.repo, destination: url).font(Theme.small)
+            }
+            if let hint = entry.prompt_hint { Text(hint).font(Theme.small).foregroundColor(Theme.comment) }
+            if let error = entry.error { Text(error).font(Theme.small).foregroundColor(Theme.red) }
         }
     }
 
@@ -824,7 +844,7 @@ struct ModelsSettingsSection: View {
                                 .cornerRadius(3)
                         }
 
-                        if isDefault {
+                        if isLocal && isDefault {
                             Text("LAUNCH DEFAULT")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundColor(Theme.cyan)
@@ -834,7 +854,7 @@ struct ModelsSettingsSection: View {
                                 .cornerRadius(3)
                         }
 
-                        if isSelected {
+                        if isLocal && isSelected {
                             Text("ACTIVE")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundColor(Theme.green)
@@ -886,56 +906,47 @@ struct ModelsSettingsSection: View {
 
             // Action & Configuration Row
             HStack(spacing: 10) {
-                // Select as Active Model button - ALWAYS CLICKABLE
-                Button(action: {
-                    vm.selectModel(id: model.id)
-                }) {
-                    HStack(spacing: 4) {
-                        if isSelected {
-                            Image(systemName: "checkmark.circle.fill")
-                        }
-                        Text(isSelected ? "Active Model" : "Select Active")
+                if isLocal {
+                    Button(action: {
+                        vm.selectModel(id: model.id)
+                    }) {
+                        Label(isSelected ? "Active Model" : "Select Active",
+                              systemImage: isSelected ? "checkmark.circle.fill" : "cpu")
+                            .font(Theme.smallMedium)
+                            .foregroundColor(isSelected ? Theme.green : Theme.fg)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(isSelected ? Theme.green.opacity(0.18) : Theme.bgDark)
+                            .cornerRadius(5)
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(isSelected ? Theme.green : Theme.border, lineWidth: 1))
                     }
-                    .font(Theme.smallMedium)
-                    .foregroundColor(isSelected ? Theme.green : Theme.fg)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(isSelected ? Theme.green.opacity(0.18) : Theme.bgDark)
-                    .cornerRadius(5)
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(isSelected ? Theme.green : Theme.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                // Set as Launch Default button - ALWAYS CLICKABLE
-                Button(action: {
-                    vm.defaultModelId = model.id
-                }) {
-                    HStack(spacing: 4) {
-                        if isDefault {
-                            Image(systemName: "star.fill")
-                        }
-                        Text(isDefault ? "Default on Launch" : "Set as Default")
+                    Button(action: {
+                        vm.defaultModelId = model.id
+                    }) {
+                        Label(isDefault ? "Default on Launch" : "Set as Default",
+                              systemImage: isDefault ? "star.fill" : "star")
+                            .font(Theme.smallMedium)
+                            .foregroundColor(isDefault ? Theme.cyan : Theme.comment)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(isDefault ? Theme.cyan.opacity(0.12) : Theme.bgDark)
+                            .cornerRadius(5)
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(isDefault ? Theme.cyan : Theme.border, lineWidth: 1))
                     }
-                    .font(Theme.smallMedium)
-                    .foregroundColor(isDefault ? Theme.cyan : Theme.comment)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(isDefault ? Theme.cyan.opacity(0.12) : Theme.bgDark)
-                    .cornerRadius(5)
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(isDefault ? Theme.cyan : Theme.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                // Show in Menu Toggle
-                Toggle(isOn: Binding(
-                    get: { vm.isModelDisplayed(id: model.id) },
-                    set: { vm.setModelDisplay(id: model.id, displayed: $0) }
-                )) {
-                    Text("Show in Menu")
-                        .font(Theme.small)
-                        .foregroundColor(isDisplayed ? Theme.fg : Theme.comment)
+                    Toggle(isOn: Binding(
+                        get: { vm.isModelDisplayed(id: model.id) },
+                        set: { vm.setModelDisplay(id: model.id, displayed: $0) }
+                    )) {
+                        Text("Show in Menu")
+                            .font(Theme.small)
+                            .foregroundColor(isDisplayed ? Theme.fg : Theme.comment)
+                    }
+                    .toggleStyle(.checkbox)
                 }
-                .toggleStyle(.checkbox)
 
                 Spacer()
 
@@ -1107,7 +1118,8 @@ struct DefaultsSettingsSection: View {
                             .foregroundColor(Theme.fgDark)
 
                         Picker("", selection: $vm.defaultModelId) {
-                            ForEach(ModelCatalog.bundledModels) { model in
+                            if vm.defaultModelId.isEmpty { Text("No downloaded models").tag("") }
+                            ForEach(ModelCatalog.bundledModels.filter { vm.availableModels.contains($0.id) }) { model in
                                 Text("\(model.name) (\(model.quantization))").tag(model.id)
                             }
                         }
@@ -1572,6 +1584,7 @@ struct StorageSettingsSection: View {
                         Button("Default") {
                             modelsDir = SetupManager.defaultModelsDirectory.path
                             UserDefaults.standard.set(modelsDir, forKey: "modelsDirectory")
+                            vm.refreshModels()
                         }
                         .buttonStyle(.plain)
                         .font(Theme.small)
@@ -1789,6 +1802,7 @@ struct StorageSettingsSection: View {
         if panel.runModal() == .OK, let url = panel.url {
             modelsDir = url.path
             UserDefaults.standard.set(url.path, forKey: "modelsDirectory")
+            vm.refreshModels()
         }
     }
 }

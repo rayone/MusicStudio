@@ -100,7 +100,7 @@ A simple way to follow a run is to filter with `jq`:
 "$PY" "$STUDIO" loras install --family minimax_music3 --file /path/to/adapter.safetensors --name "My adapter"
 "$PY" "$STUDIO" generate --model yue2:YuE2-3B-bf16 --caption "qtstrm, quiet storm" \
   --lora 'yue2:<sha256 from loras list>' --lora-strength ar=1.0 --lora-strength nar=0.8
-"$PY" "$STUDIO" loras install-particle-pack --family yue2
+"$PY" "$STUDIO" loras install-pack --family yue2  # all bundled LoRAs and Particle Effects for this family
 "$PY" "$STUDIO" generate --model yue2:YuE2-3B-bf16 --caption "acoustic soul" \
   --particle 'yue2:<particle sha256 from loras list>' --particle-strength 0.4
 "$PY" "$STUDIO" loras remove 'yue2:<sha256 from loras list>'

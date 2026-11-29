@@ -157,12 +157,15 @@ public struct ContentView: View {
 
             // Model selection. A panel rather than a native menu: native menu items cannot
             // be coloured, and their multi-part labels lost the selected model's name.
-            Button(action: { showModelPicker.toggle() }) {
+            Button(action: {
+                vm.refreshModels()
+                showModelPicker.toggle()
+            }) {
                 HStack(spacing: 4) {
                     Image(systemName: "cpu")
                         .font(.system(size: 10))
                         .foregroundColor(vm.selectedModelFamily.accentColor)
-                    Text(vm.modelNames[vm.selectedModel] ?? vm.selectedModel.components(separatedBy: ":").last ?? vm.selectedModel)
+                    Text(vm.selectedModel.isEmpty ? "No model downloaded" : (vm.modelNames[vm.selectedModel] ?? vm.selectedModel))
                         .font(Theme.smallMedium)
                         .foregroundColor(Theme.fg)
                         .lineLimit(1)
@@ -361,8 +364,7 @@ public struct ContentView: View {
     }
 }
 
-/// Header model list. The selected model is always listed, even when hidden in
-/// Settings > Models, and is shown in green with a checkmark.
+/// Downloaded models only. The active model stays visible even if hidden in Settings.
 struct ModelPickerView: View {
     @ObservedObject var vm: StudioViewModel
     let dismiss: () -> Void
@@ -374,7 +376,7 @@ struct ModelPickerView: View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(ModelFamily.allCases) { family in
                 let models = ModelCatalog.models(for: family)
-                    .filter { vm.isModelDisplayed(id: $0.id) || $0.id == vm.selectedModel }
+                    .filter { vm.availableModels.contains($0.id) && (vm.isModelDisplayed(id: $0.id) || $0.id == vm.selectedModel) }
                 if !models.isEmpty {
                     Text(sectionTitle(family).uppercased())
                         .font(.system(size: 9, weight: .semibold))
@@ -384,7 +386,9 @@ struct ModelPickerView: View {
                     ForEach(models) { row($0) }
                 }
             }
-            Divider().background(Theme.border).padding(.vertical, 4)
+            if !vm.availableModels.isEmpty {
+                Divider().background(Theme.border).padding(.vertical, 4)
+            }
             Button {
                 dismiss()
                 vm.settingsTab = .models
@@ -423,11 +427,9 @@ struct ModelPickerView: View {
                     Text("★").foregroundColor(Theme.yellow)
                 }
                 Spacer(minLength: 8)
-                if model.isAvailableLocally {
-                    Text("Ready")
-                        .font(Theme.small)
-                        .foregroundColor(selected ? Theme.green : Theme.comment)
-                }
+                Text("Ready")
+                    .font(Theme.small)
+                    .foregroundColor(selected ? Theme.green : Theme.comment)
             }
             .font(Theme.smallMedium)
             .foregroundColor(selected ? Theme.green : Theme.fg)
