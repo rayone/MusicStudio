@@ -243,6 +243,41 @@ public struct ParameterView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
+            if vm.engineSpec?.engine.lora_stages != nil {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("LoRA").font(Theme.smallBold)
+                        Menu(vm.selectedMusicLoRA?.name ?? "None") {
+                            Button("None") { vm.selectMusicLoRA(nil) }
+                            ForEach(vm.compatibleMusicLoRAs) { entry in
+                                Button(entry.name) { vm.selectMusicLoRA(entry.id) }
+                            }
+                        }
+                        if vm.compatibleMusicLoRAs.isEmpty {
+                            Text("No LoRAs installed for this model").font(Theme.small).foregroundColor(Theme.comment)
+                        }
+                        Spacer()
+                        Button("Manage LoRAs…") { vm.settingsTab = .models; vm.showSettingsSheet = true }
+                            .buttonStyle(.link)
+                    }
+                    if let selected = vm.selectedMusicLoRA {
+                        if !vm.compatibleMusicLoRAs.contains(where: { $0.id == selected.id }) {
+                            Text("\(selected.name) — unavailable").font(Theme.small).foregroundColor(Theme.red)
+                        }
+                        ForEach(selected.strengths.keys.sorted(), id: \.self) { stage in
+                            HStack {
+                                Text(stage == "ar" ? "Planning & tokens" : "Audio rendering").font(Theme.small)
+                                Slider(value: Binding(get: { vm.selectedMusicLoRA?.strengths[stage] ?? 1 },
+                                                      set: { vm.setMusicLoRAStrength(stage, $0) }), in: 0...2, step: 0.05)
+                                Text(String(format: "%.2f", selected.strengths[stage] ?? 1)).font(Theme.mono)
+                            }
+                        }
+                        if let hint = vm.compatibleMusicLoRAs.first(where: { $0.id == selected.id })?.prompt_hint {
+                            Text(hint).font(Theme.small).foregroundColor(Theme.comment)
+                        }
+                    }
+                }
+            }
         }
         .padding(12)
         .background(Theme.bgFloat)

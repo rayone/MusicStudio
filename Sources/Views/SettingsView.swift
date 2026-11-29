@@ -579,6 +579,7 @@ struct ModelsSettingsSection: View {
                 huggingFaceHubView
             }
         }
+        .onAppear { vm.refreshMusicLoRAs() }
     }
 
     private var localCatalogView: some View {
@@ -706,6 +707,50 @@ struct ModelsSettingsSection: View {
                     let models = ModelCatalog.models(for: family)
                     ForEach(models) { model in
                         modelCard(model: model)
+                    }
+                    if EngineCatalog.spec(for: family)?.engine.lora_stages != nil {
+                        Divider()
+                        HStack {
+                            Text("LoRAs").font(Theme.smallBold)
+                            Spacer()
+                            if vm.musicLoRABusy { ProgressView().controlSize(.small) }
+                            Button("Import .safetensors…") { vm.importMusicLoRA(family: family) }
+                                .disabled(vm.musicLoRABusy)
+                        }
+                        if let error = vm.musicLoRAError, !error.isEmpty {
+                            Text(error).font(Theme.small).foregroundColor(Theme.red)
+                        }
+                        ForEach(vm.musicLoRAs.filter { $0.family == family.rawValue }) { entry in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(entry.name).font(Theme.smallBold)
+                                    Spacer()
+                                    if entry.installed {
+                                        Button("Remove…") {
+                                            let alert = NSAlert()
+                                            alert.messageText = "Remove \(entry.name)?"
+                                            alert.informativeText = "This removes the local copy. Queued takes that use it will fail unless it is reinstalled before they run."
+                                            alert.addButton(withTitle: "Remove")
+                                            alert.addButton(withTitle: "Cancel")
+                                            if alert.runModal() == .alertFirstButtonReturn {
+                                                vm.changeMusicLoRA(["remove", entry.id], removedID: entry.id)
+                                            }
+                                        }.disabled(vm.musicLoRABusy)
+                                    } else if let catalogID = entry.catalog_id {
+                                        Button("Download") { vm.changeMusicLoRA(["install", "--catalog", catalogID]) }
+                                            .disabled(vm.musicLoRABusy || entry.error != nil)
+                                    }
+                                }
+                                Text("\((entry.stages ?? []).joined(separator: ", ")) • \(entry.bytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "Unknown size") • \(entry.license ?? "Adapter license not provided")")
+                                    .font(Theme.small).foregroundColor(Theme.comment)
+                                if let source = entry.source,
+                                   let url = URL(string: "https://huggingface.co/\(source.repo)/tree/\(source.revision)") {
+                                    Link(source.repo, destination: url).font(Theme.small)
+                                }
+                                if let hint = entry.prompt_hint { Text(hint).font(Theme.small).foregroundColor(Theme.comment) }
+                                if let error = entry.error { Text(error).font(Theme.small).foregroundColor(Theme.red) }
+                            }
+                        }
                     }
                 }
                 .padding(12)

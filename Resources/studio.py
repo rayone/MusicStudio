@@ -57,6 +57,7 @@ from output_naming import (
 from genre_tags import catalog_spellings, genre_from_caption, id3_genres
 from engine_runner import bundled_engines, engine_problem, run_engine
 from user_rating import validate_score, write_rating
+import music_loras
 
 # Paths & Directories
 STUDIO_DIR = Path(__file__).parent.resolve()
@@ -93,7 +94,7 @@ EMBEDDING_MODEL_ID = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
 #    leaving a half-migrated database.
 # ===========================================================================
 
-CURRENT_SCHEMA_VERSION = 16
+CURRENT_SCHEMA_VERSION = 17
 BACKUPS_DIR = DEFAULT_HOME / "backups"
 
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
@@ -205,6 +206,11 @@ def build_fts_index(con: sqlite3.Connection) -> None:
         ) kw ON kw.pid = p.id
     """)
     con.executescript(FTS_SYNC_TRIGGERS_SQL)
+
+@register_migration(16)
+def migration_v16_to_v17(con: sqlite3.Connection) -> None:
+    con.execute("ALTER TABLE generations ADD COLUMN lora TEXT")
+
 
 @register_migration(15)
 def migration_v15_to_v16(con: sqlite3.Connection) -> None:
@@ -1613,7 +1619,8 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
     for prefix in ("gen", "target", "dsp", "norm", "sb"):
         g = meta.get(prefix)
         if isinstance(g, dict):
-            clean = {k: _tag_text(v) for k, v in g.items() if v not in (None, "")}
+            clean = {k: (json.dumps(v, separators=(",", ":"), sort_keys=True) if isinstance(v, (dict, list)) else _tag_text(v))
+                     for k, v in g.items() if v not in (None, "")}
             if clean:
                 groups[prefix.upper()] = clean
     # Provenance safety net: full generation params as one JSON string.
@@ -2184,7 +2191,16 @@ def _read_text(path) -> str:
         return ""
 
 
-def generate_one(
+def generate_one(con: sqlite3.Connection, *, lora: dict | None = None, **kwargs) -> dict:
+    family = kwargs.get("family") or ((engine_for(kwargs.get("model_id", "")) or ("",))[0])
+    found = engine_for(kwargs.get("model_id", "")) or (engine_for(family) if family else None)
+    if lora is not None and not (found and _engine_block(found[1]).get("lora_stages")):
+        raise ValueError("The selected model does not support LoRAs")
+    with music_loras.resolve(DEFAULT_HOME, lora, family) as descriptor:
+        return _generate_one(con, lora_descriptor=descriptor, **kwargs)
+
+
+def _generate_one(
     con: sqlite3.Connection, *, model_path: str, caption: str, lyrics: str,
     duration: float, steps: int | None, guidance: float | None, seed: int,
     target_format: str, model_id: str = "", family: str = "",
@@ -2192,6 +2208,7 @@ def generate_one(
     prompt_id: int | None = None, job_id: int | None = None,
     index: int = 1, total: int = 1, title: str | None = None,
     genre: str | None = None, subgenre: str | None = None,
+    lora_descriptor: dict | None = None,
 ) -> dict:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -2252,8 +2269,16 @@ def generate_one(
         params={"caption": caption, "lyrics": lyrics_in, "instrumental": instrumental,
                 "seed": int(seed), "preset": "default", "options": options,
                 "max_duration_sec": float(duration), "model_dir": str(model_path),
-                "models_dir": str(MODELS_DIR), "output_path": str(wav_path)},
+                "models_dir": str(MODELS_DIR), "output_path": str(wav_path),
+                **({"lora": lora_descriptor} if lora_descriptor else {})},
     )
+    lora_used = {k: v for k, v in lora_descriptor.items() if k != "path"} if lora_descriptor else None
+    if lora_used is not None and (reply.get("used") or {}).get("lora") != lora_used:
+        wav_path.unlink(missing_ok=True)
+        abc_path = wav_path.with_suffix(".abc")
+        if str(abc_path) in (reply.get("sidecar_files") or []):
+            abc_path.unlink(missing_ok=True)
+        raise ValueError("Engine did not apply the requested LoRA")
     engine_style = (reply.get("used") or {}).get("style", "")  # style line the engine reports, for replication
     for sidecar in reply.get("sidecar_files") or []:
         if str(sidecar).endswith(".abc") and Path(sidecar).is_file():
@@ -2331,6 +2356,7 @@ def generate_one(
         "batch_id": prov.get("batch_id"),
         "songwriter_id": prov.get("songwriter_id"),
         "songwriter_revision": prov.get("songwriter_revision"),
+        "lora": lora_used,
     }
     # Requested genre (what the prompt asked for): the preset, else the job's Songwriter or
     # template genre. Written to TCON through the ID3v1 mapping and kept in TARGET_*.
@@ -2379,14 +2405,15 @@ def generate_one(
                                    seed, duration, steps, guidance, format, output_file,
                                    sidecar_file, size_mb, elapsed_sec, timings,
                                    analysis, analyzed_at, created_at, title, take_number,
-                                   audio_duration)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                   audio_duration, lora)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (job_id, prompt_id, model_id or model_path, caption, lyrics,
          seed, duration, steps, guidance, target_format, final_output,
          str(sidecar_path) if sidecar_path else None, size_mb, elapsed, timings_json,
          analysis_json,
          (os.path.getmtime(final_output) if os.path.exists(final_output) else time.time()),
-         time.time(), song_title, take_number, audio_duration),
+         time.time(), song_title, take_number, audio_duration,
+         json.dumps(lora_used, separators=(",", ":"), sort_keys=True) if lora_used else None),
     )
     gen_id = cur.lastrowid
     if job_id:
@@ -2414,6 +2441,7 @@ def generate_one(
         "format": target_format,
         "size_mb": size_mb,
         "elapsed_sec": elapsed,
+        "lora": lora_used,
     }
     emit("complete", component="worker", level="info", output_file=final_output, format=target_format,
          size_mb=size_mb, elapsed_sec=elapsed, seed=seed,
@@ -2907,6 +2935,22 @@ def retry_songwriter_reports(con: sqlite3.Connection) -> None:
             break
 
 
+def cmd_loras(args: argparse.Namespace) -> int:
+    try:
+        if args.lora_command == "list":
+            result = music_loras.list_loras(DEFAULT_HOME)
+        elif args.lora_command == "install":
+            result = music_loras.install(DEFAULT_HOME, family=args.family, file=args.file,
+                                         name=args.name, catalog_id=args.catalog)
+        else:
+            result = music_loras.remove(DEFAULT_HOME, args.id)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except (OSError, ValueError) as error:
+        print(str(error).splitlines()[0], file=sys.stderr)
+        return 1
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     global OUTPUT_DIR
     if args.output_dir:
@@ -2917,6 +2961,17 @@ def cmd_generate(args: argparse.Namespace) -> int:
     seed_models(con)
 
     wpath, mid, fam = resolve_model(con, args.model or default_model_id())
+    strengths = {}
+    for item in args.lora_strength:
+        try:
+            stage, value = item.split("=", 1)
+            if stage in strengths:
+                raise ValueError("Duplicate LoRA stage")
+            strengths[stage] = float(value)
+        except ValueError as error:
+            raise ValueError(f"Invalid LoRA strength: {item}") from error
+    if strengths and not args.lora:
+        raise ValueError("--lora-strength requires --lora")
     guidance = args.guidance if args.guidance is not None else args.cfg_scale
 
     caption = args.caption or (args.style or "Indie pop acoustic")
@@ -2935,6 +2990,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         cot=args.cot,
         abc_file=args.abc_file,
         title=args.title,
+        lora={"id": args.lora, "strengths": strengths} if args.lora else None,
     )
     return 0
 
@@ -3018,6 +3074,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 cot=str(cot or ""),
                 abc_file=params.get("abc_file"),
                 extra_options=params.get("options") if isinstance(params.get("options"), dict) else None,
+                lora=params.get("lora"),
                 prompt_id=row["prompt_id"],
                 job_id=row["id"],
                 index=done + 1,
@@ -3129,7 +3186,7 @@ def cmd_retag(args: argparse.Namespace) -> int:
     known = catalog_spellings(con)
     rows = con.execute(
         "SELECT id, job_id, model_id, seed, title, take_number, caption, sidecar_file, "
-        "output_file, created_at FROM generations ORDER BY created_at"
+        "output_file, created_at, lora FROM generations ORDER BY created_at"
     ).fetchall()
     updated = failed = missing = no_genre = 0
     songwriter_down = False
@@ -3158,6 +3215,10 @@ def cmd_retag(args: argparse.Namespace) -> int:
             "songwriter_id": prov.get("songwriter_id"),
             "songwriter_revision": prov.get("songwriter_revision"),
         }.items() if v not in (None, "")})
+        if row["lora"]:
+            gen["lora"] = json.loads(row["lora"])
+        else:
+            gen.pop("lora", None)
         meta["gen"] = gen
         # Requested genre: the job, else Songwriter, else the genre named in the prompt.
         req = (prov.get("genre") or "", prov.get("subgenre") or "")
@@ -3693,6 +3754,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rename.add_argument("--apply", action="store_true", help="Back up the database and apply file/path renames")
     p_rename.add_argument("--recover", action="store_true", help="Only finish or undo interrupted renames; print unresolved records as JSON")
     p_rename.set_defaults(func=cmd_rename_outputs)
+    p_loras = sub.add_parser("loras", help="Manage local music LoRAs")
+    lora_sub = p_loras.add_subparsers(dest="lora_command", required=True)
+    lora_sub.add_parser("list").set_defaults(func=cmd_loras)
+    lora_install = lora_sub.add_parser("install")
+    lora_install.add_argument("--family", choices=music_loras.FAMILIES)
+    lora_install.add_argument("--file")
+    lora_install.add_argument("--name")
+    lora_install.add_argument("--catalog")
+    lora_install.set_defaults(func=cmd_loras)
+    lora_remove = lora_sub.add_parser("remove")
+    lora_remove.add_argument("id")
+    lora_remove.set_defaults(func=cmd_loras)
+
 
     # generate
     p_gen = sub.add_parser("generate")
@@ -3709,6 +3783,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--format", default="mp3", choices=["wav", "mp3", "m4a", "flac"])
     p_gen.add_argument("--cot", default="full", choices=["full", "melody", "off"])
     p_gen.add_argument("--abc-file", default=None)
+    p_gen.add_argument("--lora")
+    p_gen.add_argument("--lora-strength", action="append", default=[], metavar="STAGE=VALUE")
     p_gen.set_defaults(func=cmd_generate)
 
     # worker
@@ -3821,7 +3897,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    ret = args.func(args)
+    try:
+        ret = args.func(args)
+    except (ValueError, OSError) as error:
+        if args.cmd != "generate":
+            raise
+        print(str(error).splitlines()[0], file=sys.stderr)
+        ret = 1
     sys.exit(ret or 0)
 
 if __name__ == "__main__":

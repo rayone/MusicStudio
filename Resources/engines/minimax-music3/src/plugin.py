@@ -26,6 +26,7 @@ if not (_SRC / "plugin_rpc.py").is_file():  # running from the source tree, not 
     sys.path.insert(0, str(_SRC.parents[2] / "plugins" / "sdk"))
 
 import plugin_rpc as rpc  # noqa: E402
+import music_lora  # noqa: E402
 
 MANIFEST = json.loads((_SRC.parent / "plugin.json").read_text(encoding="utf-8"))
 VERSION = MANIFEST["version"]
@@ -139,6 +140,16 @@ class Engine:
         lyrics = str(params.get("lyrics") or "").strip()
         instrumental = bool(params.get("instrumental")) or not lyrics
         lyrics = INSTRUMENTAL if instrumental else lyrics
+        descriptor = params.get("lora")
+        layout = None
+        if descriptor is not None:
+            try:
+                layout = music_lora.validate_descriptor(descriptor, "minimax_music3")
+            except FileNotFoundError as error:
+                raise rpc.PluginError(rpc.NOT_SET_UP, rpc.short_message(error)) from error
+            except (ValueError, OSError) as error:
+                raise rpc.PluginError(rpc.INVALID_PARAMS, rpc.short_message(error)) from error
+
 
         started = time.monotonic()
         job.progress("load", None)
@@ -189,12 +200,21 @@ class Engine:
 
         mm.generate_frame_hiddens, mm.denoise_chunk = frames_with_progress, denoise_with_progress
         ar_module.ar_one_frame = one_frame_with_progress
+        patches = []
         try:
+            if layout is not None:
+                try:
+                    patches = music_lora.bind_stage(self.model.language_model, layout, mx.load(descriptor["path"]),
+                                                    "ar", descriptor["strengths"]["ar"])
+                except (ValueError, KeyError, AttributeError) as error:
+                    raise rpc.PluginError(rpc.JOB_FAILED, rpc.short_message(error)) from error
             results = list(self.model.generate(caption, lyrics=lyrics, duration=duration,
                                                steps=settings["steps"], seed=seed))
         except ValueError as error:
             raise rpc.PluginError(rpc.BAD_INPUT, rpc.short_message(error)) from error
         finally:
+            for parent, name, original in patches:
+                setattr(parent, name, original)
             mm.generate_frame_hiddens, mm.denoise_chunk = original_frames, original_denoise
             ar_module.ar_one_frame = original_one_frame
         stage_times["render"] = time.monotonic() - state["t"]
@@ -217,7 +237,8 @@ class Engine:
             "instrumental": instrumental,
             "truncated": False,
             "used": {"steps": settings["steps"], "guidance": settings["guidance"], "max_duration_sec": duration,
-                     "prompt_tokens": tokens, "lyric_lines_dropped": dropped, "lyrics": lyrics},
+                     "prompt_tokens": tokens, "lyric_lines_dropped": dropped, "lyrics": lyrics,
+                     **({"lora": {k: v for k, v in descriptor.items() if k != "path"}} if descriptor else {})},
             "stages": {"load": round(loaded - started, 2),
                        **{k: round(v, 2) for k, v in stage_times.items()}},
             "sidecar_files": [],

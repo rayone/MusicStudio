@@ -92,6 +92,19 @@ A simple way to follow a run is to filter with `jq`:
 ```
 
 ## Commands
+### Music LoRAs
+
+```sh
+"$PY" "$STUDIO" loras list
+"$PY" "$STUDIO" loras install --catalog yue2-quiet-storm-midnight
+"$PY" "$STUDIO" loras install --family minimax_music3 --file /path/to/adapter.safetensors --name "My adapter"
+"$PY" "$STUDIO" generate --model yue2:YuE2-3B-bf16 --caption "qtstrm, quiet storm" \
+  --lora 'yue2:<sha256 from loras list>' --lora-strength ar=1.0 --lora-strength nar=0.8
+"$PY" "$STUDIO" loras remove 'yue2:<sha256 from loras list>'
+```
+
+Installation copies and validates the file into `$MUSICSTUDIO_HOME/loras`; the source is never removed. One adapter can be used per render. Unspecified covered stages default to `1.0`; strengths are between `0` and `2`, and at least one must be nonzero. Removal does not delete history or audio, but queued jobs using the removed adapter fail unless the same file is reinstalled first.
+
 
 ### init
 

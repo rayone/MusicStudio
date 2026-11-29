@@ -1,7 +1,7 @@
 {
   "id": "yue2",
   "name": "YuE2",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "protocol": 1,
   "description": "YuE2-3B song generation on this Mac: plans the song, writes it as tokens, then renders the audio.",
   "capabilities": ["music.generate"],
@@ -21,6 +21,7 @@
   "memory_estimate_bytes": 16000000000,
   "engine": {
     "family": "yue2",
+    "lora_stages": ["ar", "nar"],
     "display_name": "YuE2-3B",
     "description": "Plans the song, writes it as tokens, then renders the audio",
     "icon": "music.quarternote.3",

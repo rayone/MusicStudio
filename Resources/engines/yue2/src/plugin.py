@@ -27,6 +27,7 @@ if not (_SRC / "plugin_rpc.py").is_file():  # running from the source tree, not 
     sys.path.insert(0, str(_SRC.parents[2] / "plugins" / "sdk"))
 
 import plugin_rpc as rpc  # noqa: E402
+import music_lora  # noqa: E402
 
 MANIFEST = json.loads((_SRC.parent / "plugin.json").read_text(encoding="utf-8"))
 VERSION = MANIFEST["version"]
@@ -134,6 +135,14 @@ def generate(params: dict, job: rpc.Job) -> dict:
     precision = settings["precision"]
     if not (model_dir / f"ar-{precision}.safetensors").is_file():
         raise rpc.PluginError(rpc.NOT_SET_UP, f"YuE2 {precision} weights are not downloaded")
+    descriptor = params.get("lora")
+    if descriptor is not None:
+        try:
+            music_lora.validate_descriptor(descriptor, "yue2")
+        except FileNotFoundError as error:
+            raise rpc.PluginError(rpc.NOT_SET_UP, rpc.short_message(error)) from error
+        except (ValueError, OSError) as error:
+            raise rpc.PluginError(rpc.INVALID_PARAMS, rpc.short_message(error)) from error
 
     caption = str(params.get("caption") or "")
     lyrics = str(params.get("lyrics") or "").strip()
@@ -152,6 +161,10 @@ def generate(params: dict, job: rpc.Job) -> dict:
            "--model", str(model_dir), "--vae", str(vae_dir), "--precision", precision,
            "--mode", settings["cot"], "--style", style, "--lyrics", lyrics, "--seed", str(seed),
            "--cfg-scale", str(float(settings["guidance"])), "--output", str(stage_dir), "--offline"]
+    if descriptor is not None:
+        descriptor_file = workdir / "lora.json"
+        descriptor_file.write_text(json.dumps(descriptor), encoding="utf-8")
+        cmd = [sys.executable, str(_SRC / "yue2_lora.py"), str(descriptor_file), *cmd[3:]]
     abc = settings.get("abc")
     if abc and settings["cot"] != "off":
         abc_file = workdir / "input.abc"
@@ -190,6 +203,9 @@ def generate(params: dict, job: rpc.Job) -> dict:
             raise rpc.PluginError(rpc.JOB_FAILED, f"YuE2 failed: {detail}"[:240])
 
         result = json.loads((stage_dir / "result.json").read_text(encoding="utf-8"))
+        provenance = {k: v for k, v in descriptor.items() if k != "path"} if descriptor else None
+        if descriptor and (result.get("weights") or {}).get("lora") != provenance:
+            raise rpc.PluginError(rpc.JOB_FAILED, "YuE2 did not apply the requested LoRA")
         audio = stage_dir / "audio.flac"
         if not audio.is_file():
             audio = stage_dir / "audio.wav"
@@ -223,7 +239,8 @@ def generate(params: dict, job: rpc.Job) -> dict:
             "truncated": bool((result.get("truncated") or {}).get("semantic")),
             "used": {"steps": settings["steps"], "guidance": float(settings["guidance"]), "cot": settings["cot"],
                      "precision": precision, "style": style, "lyrics": lyrics,
-                     "max_duration_sec": ENGINE["max_duration_sec"]},
+                     "max_duration_sec": ENGINE["max_duration_sec"],
+                     **({"lora": provenance} if provenance else {})},
             "stages": {k: round(v, 2) for k, v in stages.items() if isinstance(v, (int, float))},
             "sidecar_files": sidecars,
             "model": {"path": str(model_dir), "decoder": str(vae_dir)},

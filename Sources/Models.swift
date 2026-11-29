@@ -791,6 +791,35 @@ public struct VSTPlugin: Hashable, Sendable {
     }
 }
 
+public struct MusicLoRASource: Codable, Hashable, Sendable {
+    public var repo: String
+    public var revision: String
+    public var file: String
+}
+
+public struct MusicLoRAUse: Codable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var sha256: String
+    public var strengths: [String: Double]
+    public var source: MusicLoRASource?
+}
+
+struct MusicLoRAEntry: Codable, Identifiable, Sendable {
+    let id: String
+    let family: String
+    let name: String
+    let sha256: String
+    let bytes: Int?
+    let stages: [String]?
+    let source: MusicLoRASource?
+    let license: String?
+    let prompt_hint: String?
+    let catalog_id: String?
+    let installed: Bool
+    let error: String?
+}
+
 public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
     public var id: String
     public var timestamp: String
@@ -812,6 +841,7 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
     public var title: String?
     /// Measured length of the delivered file; `duration` is the requested length.
     public var audio_duration: Double?
+    public var lora: MusicLoRAUse?
 
     public init(
         id: String,
@@ -832,7 +862,8 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
         analysis: TrackAnalysis? = nil,
         user_rating: Double? = nil,
         title: String? = nil,
-        audio_duration: Double? = nil
+        audio_duration: Double? = nil,
+        lora: MusicLoRAUse? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -853,6 +884,7 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
         self.user_rating = user_rating
         self.title = title
         self.audio_duration = audio_duration
+        self.lora = lora
     }
 }
 
@@ -871,8 +903,9 @@ public struct QueueJobItem: Identifiable, Hashable {
     /// Short display name for compact queue rows.
     public var model: String
     public var error: String?
+    public var lora: MusicLoRAUse?
 
-    public init(id: Int, batchId: String, status: String, position: Int, seed: Int, duration: Double, steps: Int, format: String, title: String, modelId: String, model: String, error: String? = nil) {
+    public init(id: Int, batchId: String, status: String, position: Int, seed: Int, duration: Double, steps: Int, format: String, title: String, modelId: String, model: String, error: String? = nil, lora: MusicLoRAUse? = nil) {
         self.id = id
         self.batchId = batchId
         self.status = status
@@ -885,6 +918,7 @@ public struct QueueJobItem: Identifiable, Hashable {
         self.modelId = modelId
         self.model = model
         self.error = error
+        self.lora = lora
     }
 }
 

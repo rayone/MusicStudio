@@ -100,6 +100,10 @@ MusicStudio runs two model families locally on Apple Silicon through MLX.
 
 MiniMax weights come from `mlx-community/MiniMax-Music3-*`. YuE2 weights come from `vanch007/mlx-Yue2-3B` and use the `m-a-p/YuE2-Vae` decoder. Both families support lyrics, instrumentals and up to 360 seconds of audio. Only YuE2 supports CoT planning and ABC scores.
 
+MusicStudio supports one compatible music LoRA per generation. In **Settings > Models & Weights**, download a listed adapter or import a compatible `.safetensors` file under its model family. The source and license are shown before download; the base model's license still applies. Remove deletes only MusicStudio's copy.
+
+In **Generation Parameters > LoRA**, choose an installed adapter or `None`. Strength sliders appear immediately for the stages it covers. The choice remains active for subsequent jobs, including Songwriter queues; Songwriter imports do not change it. Each queued take keeps its own snapshot. Changing model family clears the selection, and restarting the app starts with `None`. Reloading history restores the original LoRA and strengths; if it has been removed, reinstall it or choose `None` before queueing again.
+
 How they differ in practice:
 
 - MiniMax Music 3 takes a long, structured text prompt and lowercase section tags. It has a 4,500-token prompt budget.

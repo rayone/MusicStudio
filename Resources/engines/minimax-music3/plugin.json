@@ -1,7 +1,7 @@
 {
   "id": "minimax-music3",
   "name": "MiniMax Music 3",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "protocol": 1,
   "description": "MiniMax Music 3 song generation on this Mac: writes the song as audio tokens, then renders it in chunks.",
   "capabilities": ["music.generate"],
@@ -21,6 +21,7 @@
   "memory_estimate_bytes": 34000000000,
   "engine": {
     "family": "minimax_music3",
+    "lora_stages": ["ar"],
     "display_name": "MiniMax Music 3",
     "description": "Writes the song as audio tokens, then renders it in chunks",
     "icon": "waveform.path.ecg",

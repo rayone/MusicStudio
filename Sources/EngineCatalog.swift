@@ -77,6 +77,7 @@ struct EngineSpec: Decodable, Sendable {
         let max_duration_sec: Double
         let min_duration_sec: Double?
         let supports: Supports
+        let lora_stages: [String]?
         let variants: [Variant]
         let presets: [String: [String: EngineValue]]
         let controls: [Control]

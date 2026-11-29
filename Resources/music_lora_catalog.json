@@ -1,0 +1,50 @@
+[
+  {
+    "catalog_id": "yue2-instrumental-cot-full",
+    "id": "yue2:e408fd3148b75b1165f7ddbf63db575d83bb6402a0b5f876fcb767dbcb2c5414",
+    "family": "yue2",
+    "name": "Instrumental CoT Full",
+    "sha256": "e408fd3148b75b1165f7ddbf63db575d83bb6402a0b5f876fcb767dbcb2c5414",
+    "bytes": 139502088,
+    "stages": ["ar"],
+    "source": {
+      "repo": "Mothersuperior/YuE2-instrumental-cot-full-loras",
+      "revision": "947f2f4b28978b2b6c3e316e6a87925c76bf3c4b",
+      "file": "ar_lora_inst_v3abc.bf16.safetensors"
+    },
+    "license": "CC BY-NC 4.0",
+    "prompt_hint": "Try Full planning and Instrumental."
+  },
+  {
+    "catalog_id": "yue2-quiet-storm-midnight",
+    "id": "yue2:67a48492d87949acb3e7abd70021d738e103587425173074e273669fc84f2156",
+    "family": "yue2",
+    "name": "Quiet Storm Midnight",
+    "sha256": "67a48492d87949acb3e7abd70021d738e103587425173074e273669fc84f2156",
+    "bytes": 117500808,
+    "stages": ["ar", "nar"],
+    "source": {
+      "repo": "becausereasons/yue2-qtstrm-quiet-storm",
+      "revision": "2113d837cf5b47a59d8fd19a4c193bc51fd6b26c",
+      "file": "qtstrm_midnight.safetensors"
+    },
+    "license": "CC BY-NC 4.0; attribute QTSTRM LoRAs to becausereasons.",
+    "prompt_hint": "Start the style with qtstrm; try Full planning."
+  },
+  {
+    "catalog_id": "minimax-particle-female",
+    "id": "minimax_music3:38dbd81350f2e5e80aa94a84f2277a854d084c6917d109f537a889c51df35ce2",
+    "family": "minimax_music3",
+    "name": "Particle: Female",
+    "sha256": "38dbd81350f2e5e80aa94a84f2277a854d084c6917d109f537a889c51df35ce2",
+    "bytes": 15388872,
+    "stages": ["ar"],
+    "source": {
+      "repo": "ntc-ai/minimax-music3-particle-sliders",
+      "revision": "eca0b88d45794153dddbf365d54be51321d879bf",
+      "file": "comfyui/uni16-fresh-selected-v2/female_step1000_comfyui.safetensors"
+    },
+    "license": "MIT adapter; MiniMax Music 3 Community License applies to the base model.",
+    "prompt_hint": "Steers toward a female lead; start at strength 1.0."
+  }
+]

@@ -505,11 +505,12 @@ public class DB {
         let ratingColumn = _hasGenerationColumn("user_rating") ? "g.user_rating" : "NULL"
         let titleColumn = _hasGenerationColumn("title") ? "g.title" : "NULL"
         let audioDurationColumn = _hasGenerationColumn("audio_duration") ? "g.audio_duration" : "NULL"
+        let loraColumn = _hasGenerationColumn("lora") ? "g.lora" : "NULL"
         let query = """
             SELECT g.id, g.model_id, g.caption, g.lyrics, g.seed, g.duration, g.steps,
                    g.format, g.output_file, g.sidecar_file, g.size_mb, g.elapsed_sec,
                    g.created_at, g.guidance, \(evaluationColumns), \(analysisColumn), \(ratingColumn),
-                   \(titleColumn), \(audioDurationColumn)
+                   \(titleColumn), \(audioDurationColumn), \(loraColumn)
             FROM generations g
             \(evaluationJoin)
             ORDER BY g.created_at DESC
@@ -599,7 +600,8 @@ public class DB {
                     analysis: analysis,
                     user_rating: sqlite3_column_type(stmt, 30) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 30),
                     title: title,
-                    audio_duration: sqlite3_column_type(stmt, 32) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 32)
+                    audio_duration: sqlite3_column_type(stmt, 32) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 32),
+                    lora: optText(33).flatMap { try? JSONDecoder().decode(MusicLoRAUse.self, from: Data($0.utf8)) }
                 ))
             }
         }
@@ -697,11 +699,15 @@ public class DB {
                 var dur = 40.0
                 var steps = 30
                 var fmt = "mp3"
+                var lora: MusicLoRAUse?
                 if let d = paramsJson.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     dur = obj["duration"] as? Double ?? 40.0
                     steps = obj["steps"] as? Int ?? 30
                     fmt = obj["format"] as? String ?? "mp3"
+                    if let value = obj["lora"], let data = try? JSONSerialization.data(withJSONObject: value) {
+                        lora = try? JSONDecoder().decode(MusicLoRAUse.self, from: data)
+                    }
                 }
 
                 let title = cap.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? "Queued Song"
@@ -718,7 +724,7 @@ public class DB {
                     title: String(title.prefix(60)),
                     modelId: model,
                     model: model.components(separatedBy: ":").last ?? model,
-                    error: optText(8)
+                    error: optText(8), lora: lora
                 ))
             }
         }

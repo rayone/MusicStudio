@@ -21,6 +21,11 @@ public class StudioViewModel: ObservableObject {
     @Published public var modelNames: [String: String] = [:]
     @Published public var unavailableModels: Set<String> = []
     @Published public var modelReasons: [String: String] = [:]
+    @Published var musicLoRAs: [MusicLoRAEntry] = []
+    @Published var selectedMusicLoRA: MusicLoRAUse?
+    @Published var musicLoRABusy = false
+    @Published var musicLoRAError: String?
+    let musicLoRAQueue = DispatchQueue(label: "studio.music-lora.serial")
 
     /// Set of model IDs that the user chose to display in the main header model menu.
     @Published public var displayedModelIds: Set<String> = {
@@ -496,6 +501,7 @@ Sound of the future rolling through the land
     public func startEngineServices() {
         guard !engineServicesStarted else { return }
         engineServicesStarted = true
+        refreshMusicLoRAs()
         self.netAudio.autoStart()
         let python = pythonBin, script = studioScript, path = dbPath, env = engineEnvironment
         engineQueue.async { [weak self] in
@@ -729,6 +735,8 @@ Sound of the future rolling through the land
     /// `takes` is the full revision list for the song id (already grouped by the caller).
     public func queueAllTakes(songId: String, title: String, takes: [Int]) {
         guard !takes.isEmpty else { return }
+        guard validateMusicLoRASelection() else { return }
+        let runLoRA = musicLoRASnapshot()
 
         let runModel = selectedModel
         let family = selectedModelFamily
@@ -771,6 +779,7 @@ Sound of the future rolling through the land
                         "genre": song.resolvedGenre,
                         "subgenre": song.resolvedSubgenre
                     ]
+                    if let runLoRA { paramsObj["lora"] = runLoRA }
 
                     // Engines with an ABC control only: snapshot the take's own ABC score durably.
                     if usesAbc,
@@ -782,7 +791,9 @@ Sound of the future rolling through the land
                         paramsObj["abc_file"] = queuedAbc.path
                     }
 
-                    let paramsJson = (try? String(data: JSONSerialization.data(withJSONObject: paramsObj), encoding: .utf8)) ?? "{}"
+                    guard let paramsJson = try String(data: JSONSerialization.data(withJSONObject: paramsObj), encoding: .utf8) else {
+                        throw NSError(domain: "MusicStudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not encode queued settings"])
+                    }
                     let jobSeed = Int.random(in: 100_000...999_999_999)
                     let jobId = DB.shared?.enqueueJob(
                         batchId: batchId,
@@ -816,6 +827,8 @@ Sound of the future rolling through the land
     /// "queue all same-titled takes" both pass their distinct ids here.
     public func queueSongs(_ items: [(id: String, revision: Int, title: String)], label: String) {
         guard !items.isEmpty else { return }
+        guard validateMusicLoRASelection() else { return }
+        let runLoRA = musicLoRASnapshot()
         // Mark them queued immediately so a second click cannot queue them twice.
         let keys = Set(items.map { "\($0.id):\($0.revision)" })
         songwriterQueuing.formUnion(keys)
@@ -862,6 +875,7 @@ Sound of the future rolling through the land
                         "genre": song.resolvedGenre,
                         "subgenre": song.resolvedSubgenre
                     ]
+                    if let runLoRA { paramsObj["lora"] = runLoRA }
 
                     if usesAbc,
                        !song.resolvedAbcScore.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -872,7 +886,9 @@ Sound of the future rolling through the land
                         paramsObj["abc_file"] = queuedAbc.path
                     }
 
-                    let paramsJson = (try? String(data: JSONSerialization.data(withJSONObject: paramsObj), encoding: .utf8)) ?? "{}"
+                    guard let paramsJson = try String(data: JSONSerialization.data(withJSONObject: paramsObj), encoding: .utf8) else {
+                        throw NSError(domain: "MusicStudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not encode queued settings"])
+                    }
                     let jobSeed = Int.random(in: 100_000...999_999_999)
                     let jobId = DB.shared?.enqueueJob(
                         batchId: batchId,
@@ -972,6 +988,7 @@ Sound of the future rolling through the land
 
     // MARK: - Model Configuration
     public func selectModel(id: String) {
+        if let family = ModelFamily.of(modelId: id), family != selectedModelFamily { selectedMusicLoRA = nil }
         self.selectedModel = id
         UserDefaults.standard.set(id, forKey: "lastSelectedModel")
         if let family = ModelFamily.of(modelId: id) {
@@ -1587,6 +1604,8 @@ Sound of the future rolling through the land
     }
 
     private func enqueueCurrentParams(startWorker: Bool) {
+        guard validateMusicLoRASelection() else { return }
+        let runLoRA = musicLoRASnapshot()
         let runCaption = caption
         let runLyrics = isInstrumental ? instrumentalLyrics : lyrics
         let runDuration = queuedDuration(for: selectedModelFamily)
@@ -1608,6 +1627,7 @@ Sound of the future rolling through the land
             "cot": runCot,
             "options": runOptions
         ]
+        if let runLoRA { paramsObj["lora"] = runLoRA }
         if let title = selectedTemplate?.title, !title.isEmpty {
             paramsObj["title"] = title
         }
@@ -1644,7 +1664,11 @@ Sound of the future rolling through the land
             paramsObj["abc_file"] = queuedAbc.path
         }
 
-        let paramsJson = (try? String(data: JSONSerialization.data(withJSONObject: paramsObj), encoding: .utf8)) ?? "{}"
+        guard let data = try? JSONSerialization.data(withJSONObject: paramsObj),
+              let paramsJson = String(data: data, encoding: .utf8) else {
+            statusText = "Could not encode queued settings"
+            return
+        }
         let batchId = UUID().uuidString
 
         let count = self.batchCount
@@ -2034,6 +2058,7 @@ Sound of the future rolling through the land
         } else if let family = ModelFamily.of(modelId: item.model) {
             selectedModelFamily = family
         }
+        selectedMusicLoRA = item.lora
 
         // Caption + lyrics from the recorded generation
         if !item.caption.isEmpty { self.caption = item.caption }

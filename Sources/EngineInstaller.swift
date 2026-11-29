@@ -56,6 +56,10 @@ enum EngineInstaller {
                 try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 try fm.copyItem(at: source, to: staging)
                 try fm.copyItem(at: sdk, to: staging.appendingPathComponent("src/plugin_rpc.py"))
+                if engine.engine.lora_stages != nil {
+                    try fm.copyItem(at: sdk.deletingLastPathComponent().appendingPathComponent("music_lora.py"),
+                                    to: staging.appendingPathComponent("src/music_lora.py"))
+                }
             } catch {
                 return fail("could not copy the engine: \(error.localizedDescription)")
             }
