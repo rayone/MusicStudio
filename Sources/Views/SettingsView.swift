@@ -542,9 +542,6 @@ struct ModelsSettingsSection: View {
             .pickerStyle(.segmented)
 
             if subTab == 0 {
-                if let use = vm.unavailableMusicLoRA {
-                    unavailableAdapter(use.name) { vm.selectMusicLoRA(nil) }
-                }
                 if let use = vm.unavailableParticle {
                     unavailableAdapter(use.name) { vm.selectParticle(nil) }
                 }

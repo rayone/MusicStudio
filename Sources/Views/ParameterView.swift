@@ -243,34 +243,6 @@ public struct ParameterView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            let loras = vm.compatibleMusicLoRAs
-            if !loras.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("LoRA").font(Theme.smallBold)
-                        let active = loras.first { $0.id == vm.selectedMusicLoRA?.id }
-                        Menu(active?.name ?? "None") {
-                            Button("None") { vm.selectMusicLoRA(nil) }
-                            ForEach(loras) { entry in
-                                Button(entry.name) { vm.selectMusicLoRA(entry.id) }
-                                    .disabled(entry.id == vm.selectedParticle?.id)
-                            }
-                        }
-                        .help(active?.prompt_hint ?? "Select a LoRA")
-                        Spacer(minLength: 0)
-                    }
-                    if let selected = vm.selectedMusicLoRA, loras.contains(where: { $0.id == selected.id }) {
-                        ForEach(selected.strengths.keys.sorted(), id: \.self) { stage in
-                            HStack {
-                                Text(stage == "ar" ? "Planning & tokens" : "Audio rendering").font(Theme.small)
-                                Slider(value: Binding(get: { vm.selectedMusicLoRA?.strengths[stage] ?? 1 },
-                                                      set: { vm.setMusicLoRAStrength(stage, $0) }), in: 0...2, step: 0.05)
-                                Text(String(format: "%.2f", selected.strengths[stage] ?? 1)).font(Theme.mono)
-                            }
-                        }
-                    }
-                }
-            }
             let particles = vm.compatibleParticles
             if !particles.isEmpty {
                 particleRow(particles)

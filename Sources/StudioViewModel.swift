@@ -20,7 +20,6 @@ public class StudioViewModel: ObservableObject {
     @Published public var availableModels: [String] = []
     @Published public var modelNames: [String: String] = [:]
     @Published var musicLoRAs: [MusicLoRAEntry] = []
-    @Published var selectedMusicLoRA: MusicLoRAUse?
     @Published var selectedParticle: MusicLoRAUse?
     @Published var musicLoRABusy = false
     @Published var musicLoRAError: String?
@@ -975,7 +974,6 @@ Sound of the future rolling through the land
     public func selectModel(id: String) {
         guard requireDownloadedModel(id) else { return }
         if let family = ModelFamily.of(modelId: id), family != selectedModelFamily {
-            selectedMusicLoRA = nil
             selectedParticle = nil
         }
         self.selectedModel = id
@@ -1092,7 +1090,6 @@ Sound of the future rolling through the land
             if defaultModelId.isEmpty {
                 selectedModel = ""
                 selectedModelFamily = .primary
-                selectedMusicLoRA = nil
                 selectedParticle = nil
             } else {
                 selectModel(id: defaultModelId)
@@ -2049,8 +2046,14 @@ Sound of the future rolling through the land
     public func loadFromHistory(_ item: GenerationHistoryItem) {
         guard requireDownloadedModel(item.model) else { return }
         selectModel(id: item.model)
-        selectedMusicLoRA = item.lora
-        selectedParticle = item.particle
+        if let legacy = item.lora, item.particle == nil,
+           legacy.strengths.count == 1, let strength = legacy.strengths["ar"], (0...1).contains(strength),
+           musicLoRAs.contains(where: { $0.id == legacy.id && $0.pack == "particle" }) {
+            selectedParticle = legacy
+        } else {
+            selectedParticle = item.particle
+            if item.lora != nil { statusText = "Loaded without the original LoRA. Create supports only Particle Effects." }
+        }
 
         // Caption + lyrics from the recorded generation
         if !item.caption.isEmpty { self.caption = item.caption }
