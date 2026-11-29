@@ -220,7 +220,9 @@ def resolve(home, selection, family, *, particle=False):
         raise ValueError('LoRA is incompatible with selected model')
     with _lock(home, family, digest, False):
         metadata = _read(home, identifier, verify=True)
-        if particle and not any(row['id'] == identifier and row.get('pack') == 'particle' for row in catalog()):
+        if particle and metadata.get('pack') != 'particle' and not any(
+            row['id'] == identifier and row.get('pack') == 'particle' for row in catalog()
+        ):
             raise ValueError('Not a Particle Effects adapter')
         supplied = selection.get('strengths', {})
         if not isinstance(supplied, dict) or set(supplied) - set(metadata['stages']):

@@ -60,6 +60,51 @@ def check(projection):
     assert bool(mx.array_equal(model.model.layers[0].self_attn.q_proj(x), original(x)).item())
 
 
+def check_routed():
+    import numpy as np
+
+    rng = np.random.default_rng(1709)
+    rand = lambda *shape: rng.normal(0, 0.4, shape).astype(np.float32)
+    linear = nn.Linear(4, 3)
+    model = Model(linear)
+    prefix = "projection"
+    down, up, cloud, x = rand(8, 4), rand(3, 8), rand(128, 4), rand(2, 4)
+    factors = {prefix + ".lora_down.weight": down, "up": up, "alpha": np.array(8, np.float32), "particles": cloud}
+    paths = {}
+    for branch, widths in (("router", (8, 16, 16, 16, 4)), ("net", (12, 48, 48, 48, 8))):
+        paths[branch] = []
+        for i, (width_in, width_out) in enumerate(zip(widths, widths[1:])):
+            weight, bias = rand(width_out, width_in), rand(width_out)
+            key = f"{prefix}.bridge.{branch}.{2 * i}"
+            factors[key + ".weight"], factors[key + ".bias"] = weight, bias
+            paths[branch].append((weight, bias))
+
+    def reference_mlp(features, weights):
+        for i, (weight, bias) in enumerate(weights):
+            features = features @ weight.T + bias
+            if i < len(weights) - 1:
+                features = np.where(features < 0, features * 0.2, features)
+        return features
+
+    features = x @ down.T
+    logits = reference_mlp(features, paths["router"]) @ cloud.T / 2
+    probs = np.exp(logits - logits.max(axis=-1, keepdims=True))
+    mix = (probs / probs.sum(axis=-1, keepdims=True)) @ cloud
+    expected = reference_mlp(np.concatenate((features, mix), axis=-1), paths["net"]) @ up.T
+    p = Projection("ar", 0, "self_attn", "q_proj", prefix + ".lora_down.weight", "up", "alpha", 8, 0, 3, 1)
+    layout = AdapterLayout("yue2", (p,), routed=True)
+    tensors = {k: mx.array(v) for k, v in factors.items()}
+    x = mx.array(x)
+    base = np.asarray(linear(x))
+    assert bind_stage(model, layout, tensors, "ar", 0) == []
+    for strength in (0.5, 1):
+        for parent, name, original in bind_stage(model, layout, tensors, "ar", strength):
+            # Metal's float32 matmuls use reduced-precision multiplication on this backend.
+            actual = np.asarray(parent.q_proj(x)) - base
+            assert np.linalg.norm(actual - strength * expected) < 0.02 * np.linalg.norm(strength * expected)
+            setattr(parent, name, original)
+
+
 def fixture_check(home, engine):
     models = Path(os.environ.get('MUSICSTUDIO_MODELS_DIR', Path.home() / '.MusicStudio/models'))
     if engine == 'minimax-music3':
@@ -158,6 +203,7 @@ def main():
     for bits in (4, 6, 8):
         check(nn.QuantizedLinear(64, 3, group_size=64, bits=bits))
     check(nn.QuantizedLinear(64, 3, group_size=32, bits=8, mode='mxfp8'))
+    check_routed()
     print('MLX LoRA residual and restoration passed')
     if args.fixture_home:
         fixture_check(args.fixture_home, args.engine)

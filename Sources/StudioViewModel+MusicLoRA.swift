@@ -6,7 +6,7 @@ extension StudioViewModel {
         guard let family = ModelFamily.of(modelId: selectedModel),
               family.spec?.engine.lora_stages?.contains("ar") == true else { return [] }
         return musicLoRAs.filter {
-            $0.family == family.rawValue && $0.pack == "particle" &&
+            $0.family == family.rawValue && $0.pack == "particle" && $0.catalog_id != nil &&
                 $0.installed && $0.error == nil && $0.stages == ["ar"]
         }
     }

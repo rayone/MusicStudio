@@ -59,7 +59,7 @@ def main():
             finally:
                 for parent, name, wrapper in wrappers:
                     setattr(parent, name, wrapper)
-            # Particle distills target composition, not the renderer's BF16 conditioning.
+            # Particle Effects target composition, not the renderer's BF16 conditioning.
             if shared is not None and adapters.get('particle', {}).get('strengths', {}).get('ar'):
                 for parent, name, original in patches:
                     setattr(parent, name, original)

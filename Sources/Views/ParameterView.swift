@@ -268,7 +268,9 @@ extension ParameterView {
                 }
             }
             .accessibilityLabel("Particle Effect")
-            .help(entry?.prompt_hint ?? "Select a Particle Effect")
+            .help([entry?.prompt_hint ?? "Select a Particle Effect",
+                   vm.selectedModelFamily.rawValue == "yue2" ? "The published demos use Planning Off, without a saved score." : nil]
+                .compactMap { $0 }.joined(separator: "\n"))
             if entry != nil {
                 Slider(value: Binding(get: { vm.selectedParticle?.strengths["ar"] ?? 0 },
                                       set: { vm.setParticleStrength($0) }), in: 0...1, step: 0.1)
