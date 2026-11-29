@@ -62,6 +62,25 @@ def caption_to_style(caption: str) -> str:
     return lines[0] if lines else "indie pop, acoustic guitar, warm vocal"
 
 
+def particle_style(style: str, name: str, instrumental: bool) -> str:
+    effect = name.removeprefix("Particle: ")
+    tags = [tag.strip() for tag in style.split(",") if tag.strip()]
+    if effect in ("Male", "Female"):
+        if instrumental:
+            return style
+        opposite = "female" if effect == "Male" else "male"
+        registers = "soprano|alto" if opposite == "female" else "tenor|baritone|bass"
+        conflicting_voice = re.compile(rf"\b(?:{opposite}|(?:{registers})\s+(?:vocal|voice))\b", re.I)
+        return ", ".join([f"{effect.lower()} lead vocal", *(tag for tag in tags if not conflicting_voice.search(tag))])
+    # A genre slider should not compete with the old genre and instrumentation.
+    # Retain the timing, key, language and voice rather than the old arrangement.
+    context = re.compile(r"\bbpm\b|^[A-G][#♭b]?\s+(?:minor|major)$|\b(?:vocal|voice|choir|instrumental)\b", re.I)
+    keep = [tag for tag in tags if context.search(tag)]
+    if tags and re.fullmatch(r"[A-Za-z]+", tags[0]) and len(tags) > 1 and re.search(r"\bbpm\b", tags[1], re.I):
+        keep.insert(0, tags[0])
+    return ", ".join([effect, *keep])
+
+
 def prepare_conversion(model_dir: Path) -> None:
     """Drop optional-precision entries whose files are absent: the engine validates the whole
     conversion manifest, and a stale 8-bit or 4-bit record must not block an intact bf16 model."""
@@ -148,6 +167,10 @@ def generate(params: dict, job: rpc.Job) -> dict:
     instrumental = bool(params.get("instrumental")) or not lyrics
     lyrics = "[Instrumental]" if instrumental else lyrics
     style = caption_to_style(caption)
+    particle = params.get("particle")
+    active_particle = particle is not None and particle["strengths"]["ar"] > 0
+    if active_particle:
+        style = particle_style(style, particle["name"], instrumental)
     vae_dir = find_vae(model_dir, models_dir)
     prepare_conversion(model_dir)
 
@@ -165,7 +188,9 @@ def generate(params: dict, job: rpc.Job) -> dict:
         descriptor_file.write_text(json.dumps({key: params[key] for key in layouts}), encoding="utf-8")
         cmd = [sys.executable, str(_SRC / "yue2_lora.py"), str(descriptor_file), *cmd[3:]]
     abc = settings.get("abc")
-    if abc and settings["cot"] != "off":
+    # A reused ABC score locks the original melody and chords ahead of the adapter.
+    # Keep the requested planning mode, but plan from the steered prompt instead.
+    if abc and settings["cot"] != "off" and not active_particle:
         abc_file = workdir / "input.abc"
         abc_file.write_text(abc, encoding="utf-8")
         cmd += ["--abc", str(abc_file)]

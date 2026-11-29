@@ -1,7 +1,7 @@
 {
   "id": "yue2",
   "name": "YuE2",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "protocol": 1,
   "description": "YuE2-3B song generation on this Mac: plans the song, writes it as tokens, then renders the audio.",
   "capabilities": ["music.generate"],
