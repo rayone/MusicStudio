@@ -32,6 +32,14 @@ public struct AudioPlayerBarView: View {
                 castingBanner
             }
             playerRow
+            if let error = vm.playbackError {
+                Text(error)
+                    .font(Theme.small)
+                    .foregroundStyle(Theme.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+            }
         }
         .background(Theme.bgFloat)
         .cornerRadius(8)

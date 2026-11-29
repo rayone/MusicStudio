@@ -349,6 +349,7 @@ Sound of the future rolling through the land
     @Published public var currentPlayingFile: String? = nil
     @Published public var audioProgress: Double = 0.0
     @Published public var audioDuration: Double = 0.0
+    @Published var playbackError: String?
 
     // MARK: - Studio Tab (inspector + spectrogram)
     /// Track selected in the Studio library, driving the metadata inspector + spectrogram.
@@ -2121,7 +2122,12 @@ Sound of the future rolling through the land
     /// the engine through the post-effect tap, so track changes, plugins and seeks
     /// reach the receiver without any file being handed to it.
     public func playAudio(path: String) {
-        guard FileManager.default.fileExists(atPath: path) else { return }
+        let filename = URL(fileURLWithPath: path).lastPathComponent
+        guard FileManager.default.fileExists(atPath: path) else {
+            playbackError = "Audio file missing: \(filename)"
+            return
+        }
+        playbackError = nil
         stopAudio()
         do {
             try audioEngine.load(path: path)
@@ -2136,7 +2142,7 @@ Sound of the future rolling through the land
                 netAudio.transport("resume")
             }
         } catch {
-            self.statusText = "Playback error: \(error.localizedDescription)"
+            playbackError = "Could not play \(filename): \(error.localizedDescription)"
         }
     }
 
