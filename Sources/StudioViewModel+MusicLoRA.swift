@@ -2,14 +2,31 @@ import Foundation
 import AppKit
 
 extension StudioViewModel {
-    var availableAdapters: [MusicLoRAEntry] {
-        musicLoRAs.filter { $0.family == selectedModelFamily.rawValue && $0.installed && $0.error == nil }
+    private var availableAdapters: [MusicLoRAEntry] {
+        guard let family = ModelFamily.of(modelId: selectedModel),
+              let stages = family.spec?.engine.lora_stages else { return [] }
+        return musicLoRAs.filter {
+            guard $0.family == family.rawValue, $0.installed, $0.error == nil,
+                  let targets = $0.stages, !targets.isEmpty else { return false }
+            return targets.allSatisfy(stages.contains) && ($0.pack == nil || targets == ["ar"])
+        }
     }
 
-    var compatibleMusicLoRAs: [MusicLoRAEntry] { availableAdapters.filter { $0.pack == nil } }
+    // Old takes can have a Particle adapter recorded in the regular LoRA slot.
+    var compatibleMusicLoRAs: [MusicLoRAEntry] {
+        availableAdapters.filter { $0.pack == nil || $0.id == selectedMusicLoRA?.id }
+    }
+
     var compatibleParticles: [MusicLoRAEntry] {
-        let pack = musicLoRAs.filter { $0.family == selectedModelFamily.rawValue && $0.pack == "particle" }
-        return pack.allSatisfy { $0.installed && $0.error == nil } ? pack : []
+        availableAdapters.filter { $0.pack == "particle" && $0.id != selectedMusicLoRA?.id }
+    }
+
+    var unavailableMusicLoRA: MusicLoRAUse? {
+        selectedMusicLoRA.flatMap { use in compatibleMusicLoRAs.contains { $0.id == use.id } ? nil : use }
+    }
+
+    var unavailableParticle: MusicLoRAUse? {
+        selectedParticle.flatMap { use in availableAdapters.contains { $0.id == use.id && $0.pack == "particle" } ? nil : use }
     }
 
     func selectMusicLoRA(_ id: String?) {
@@ -40,6 +57,10 @@ extension StudioViewModel {
 
     func adapterSnapshot() -> [String: Any]? {
         var snapshot: [String: Any] = [:]
+        if let unavailable = unavailableMusicLoRA ?? unavailableParticle {
+            statusText = "\(unavailable.name) is unavailable. Reinstall it or clear the selection in Settings → Models & Weights."
+            return nil
+        }
         for (key, selection) in [("lora", selectedMusicLoRA), ("particle", selectedParticle)] {
             guard let use = selection else { continue }
             let particle = key == "particle"
@@ -49,7 +70,7 @@ extension StudioViewModel {
                   (particle || use.strengths.values.contains(where: { $0 > 0 })),
                   let data = try? JSONEncoder().encode(use),
                   let value = try? JSONSerialization.jsonObject(with: data) else {
-                statusText = "\(particle ? "Particle Effect" : "LoRA") is unavailable or has invalid strength. Reinstall it or choose None."
+                statusText = "Invalid \(particle ? "Particle Effect" : "LoRA") strength. Adjust it or choose None."
                 return nil
             }
             snapshot[key] = value

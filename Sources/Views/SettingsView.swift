@@ -541,6 +541,15 @@ struct ModelsSettingsSection: View {
             }
             .pickerStyle(.segmented)
 
+            if subTab == 0 {
+                if let use = vm.unavailableMusicLoRA {
+                    unavailableAdapter(use.name) { vm.selectMusicLoRA(nil) }
+                }
+                if let use = vm.unavailableParticle {
+                    unavailableAdapter(use.name) { vm.selectParticle(nil) }
+                }
+            }
+
             // System Profile Banner
             HStack(spacing: 12) {
                 Image(systemName: "cpu")
@@ -580,6 +589,15 @@ struct ModelsSettingsSection: View {
             }
         }
         .onAppear { vm.refreshMusicLoRAs() }
+    }
+
+    private func unavailableAdapter(_ name: String, clear: @escaping () -> Void) -> some View {
+        HStack {
+            Text("\(name) is unavailable for the selected model.").foregroundColor(Theme.comment)
+            Spacer()
+            Button("Clear Selection", action: clear)
+        }
+        .font(Theme.small)
     }
 
     private var localCatalogView: some View {
