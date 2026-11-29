@@ -1293,6 +1293,10 @@ class StreamServer:
         self._file_path: Optional[str] = None
         self._file_mime: str = "audio/mpeg"
         self._file_token: int = 0  # bumped per file so stale stream URLs 404
+        # Live /stream clients: token -> monotonic time the receiver last accepted a
+        # write (drain returned). Distinguishes a receiver that is pulling audio from one
+        # whose session died while idle but left its sockets open.
+        self._live_clients: dict[object, float] = {}
 
     # --- LAN address discovery ------------------------------------------------
     @staticmethod
@@ -1547,16 +1551,22 @@ class StreamServer:
                 writer.write(_wav_header(self.fmt)[start:])
             await writer.drain()
 
-            cursor = self.buffer._total  # start from "now" (live)
-            while not self._stop.is_set():
-                data, cursor = await self.loop.run_in_executor(
-                    self._io_pool, self.buffer.read_from, cursor, 0.25)
-                if not data:
-                    # Engine paused/stalled: send real-time silence so the receiver's
-                    # buffer doesn't underrun and drop the session.
-                    data = self._silence(0.25)
-                writer.write(data)
-                await writer.drain()
+            client = object()
+            self._live_clients[client] = time.monotonic()
+            try:
+                cursor = self.buffer._total  # start from "now" (live)
+                while not self._stop.is_set():
+                    data, cursor = await self.loop.run_in_executor(
+                        self._io_pool, self.buffer.read_from, cursor, 0.25)
+                    if not data:
+                        # Engine paused/stalled: send real-time silence so the
+                        # receiver's buffer doesn't underrun and drop the session.
+                        data = self._silence(0.25)
+                    writer.write(data)
+                    await writer.drain()
+                    self._live_clients[client] = time.monotonic()
+            finally:
+                self._live_clients.pop(client, None)
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         except Exception as exc:
@@ -1566,6 +1576,18 @@ class StreamServer:
                 writer.close()
             except Exception:
                 pass
+
+    async def wait_for_live_progress(self, since: float, timeout: float) -> bool:
+        """True once any live /stream client accepts audio written after ``since``
+        (monotonic seconds); False if none does within ``timeout``. A dead receiver
+        stops draining (or has disconnected), so its timestamp never advances."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if any(t > since for t in self._live_clients.values()):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.1)
 
     def _silence(self, seconds: float) -> bytes:
         n = int(seconds * self.fmt.sample_rate) * self.fmt.channels * (self.fmt.bits // 8)
@@ -1680,6 +1702,10 @@ class Controller:
 
     MAX_RECONNECT = 3
     RECONNECT_BACKOFF = [1.0, 2.0, 4.0]
+    # How long a play/resume waits for the receiver to accept freshly written live audio
+    # before treating the session as dead. A healthy receiver drains within one 0.25 s
+    # chunk.
+    LIVE_VERIFY_SECONDS = 2.5
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
@@ -1871,34 +1897,78 @@ class Controller:
         self._start_monitor()
 
     async def play_file(self, path: Optional[str], title: str = "") -> None:
-        """Change the track on the already-active receiver. If the receiver slept (or the
-        session otherwise died) the existing connection is stale, so a plain start_stream
-        fails; we then rebuild the pipeline (release → connect → start_stream) once so the
-        play action always reactivates streaming."""
+        """Change the track on the already-active receiver, reactivating the pipeline if
+        the existing session is stale (see ``_reactivate``)."""
         self.stream.set_file(path)
         self.current_title = title or (os.path.basename(path) if path else "")
         if self.active is None or self.active_backend is None:
             return
+        log(f"[{self.active.protocol}] play_file → {self.stream.playback_url()}")
+        await self._reactivate()
+
+    async def _reactivate(self, verify_live: bool = False) -> None:
+        """Restart the stream on the existing session. If that throws (stale session,
+        e.g. renderer slept) or, with ``verify_live``, the receiver still does not pull
+        the live stream, rebuild the pipeline (release → connect → start_stream) once,
+        the same as re-selecting the receiver. Ends in ``streaming`` or ``error``."""
+        receiver, backend = self.active, self.active_backend
+        if receiver is None or backend is None:
+            return
         try:
-            log(f"[{self.active.protocol}] play_file → {self.stream.playback_url()}")
-            await self.active_backend.start_stream(self.active)
-            self.set_state("streaming", detail=f"Streaming to {self.active.name}")
+            since = time.monotonic()
+            await backend.start_stream(receiver)
+            if verify_live and not await self.stream.wait_for_live_progress(
+                    since, self.LIVE_VERIFY_SECONDS):
+                raise RuntimeError("receiver did not pull the restarted stream")
+            self.set_state("streaming", detail=f"Streaming to {receiver.name}")
+            return
         except Exception as exc:
-            # Stale session (e.g. renderer slept). Rebuild the connection and retry once.
-            log(f"[{self.active.protocol}] play_file failed on existing session ({exc}); "
-                f"reactivating pipeline", level="warn")
-            self.set_state("connecting", detail=f"Reconnecting to {self.active.name}…")
+            log(f"[{receiver.protocol}] stream restart failed on existing session "
+                f"({exc}); reactivating pipeline", level="warn")
+        self.set_state("connecting", detail=f"Reconnecting to {receiver.name}…")
+        try:
+            await backend.release(receiver)
+        except Exception as rel_exc:
+            log(f"[{receiver.protocol}] release before retry failed: {rel_exc}", level="warn")
+        try:
+            await backend.connect(receiver)
+            await backend.start_stream(receiver)
+            self.set_state("streaming", detail=f"Streaming to {receiver.name}")
+        except Exception as exc2:
+            self.set_state("error", detail=f"Playback failed: {exc2}")
+            emit("error", message=f"Could not play on {receiver.name}: {exc2}")
+
+    async def ensure_playing(self) -> None:
+        """Make the active receiver play and verify audio actually reaches it.
+
+        Receivers drop an idle session on their own (Cast/DLNA media session times out,
+        a renderer sleeps) while their control ports stay open, so a plain resume
+        "succeeds" and nothing plays. For the live tap stream we resume, then wait for
+        the receiver to accept freshly written audio; if it doesn't, the session is
+        restarted (and rebuilt if needed). A healthy paused session is only resumed."""
+        receiver, backend = self.active, self.active_backend
+        if receiver is None or backend is None:
+            return
+        # connecting/reconnecting: select or the monitor already owns the session.
+        if self.state not in ("streaming", "paused"):
+            return
+        since = time.monotonic()
+        if self.state == "paused":
             try:
-                await self.active_backend.release(self.active)
-            except Exception as rel_exc:
-                log(f"[{self.active.protocol}] release before retry failed: {rel_exc}", level="warn")
-            try:
-                await self.active_backend.connect(self.active)
-                await self.active_backend.start_stream(self.active)
-                self.set_state("streaming", detail=f"Streaming to {self.active.name}")
-            except Exception as exc2:
-                self.set_state("error", detail=f"Playback failed: {exc2}")
-                emit("error", message=f"Could not play on {self.active.name}: {exc2}")
+                await backend.transport(receiver, "resume")
+            except Exception as exc:
+                log(f"[{receiver.protocol}] resume failed: {exc}", level="warn")
+        live = self.stream._file_path is None
+        if live and not await self.stream.wait_for_live_progress(
+                since, self.LIVE_VERIFY_SECONDS):
+            log(f"[{receiver.protocol}] {receiver.name} is not pulling the stream; "
+                f"restarting session", level="warn")
+            await self._reactivate(verify_live=True)
+        else:
+            self.set_state("streaming", detail=f"Streaming to {receiver.name}")
+        # The monitor exits while paused; restart it so reconnection works again.
+        if self.state == "streaming":
+            self._start_monitor()
 
     async def seek(self, position: float, token: int = 0) -> None:
         """Seek the active session. For a file-backed receiver this is a native seek.
@@ -1923,15 +1993,17 @@ class Controller:
         emit("seek_ack", token=token)
 
     async def transport(self, action: str) -> None:
-        """pause / resume / stop on the active remote session."""
+        """pause / resume / stop on the active remote session. Resume verifies the
+        stream and reactivates it if the receiver dropped it (``ensure_playing``)."""
         if self.active is None or self.active_backend is None:
+            return
+        if action == "resume":
+            await self.ensure_playing()
             return
         try:
             await self.active_backend.transport(self.active, action)
             if action == "pause":
                 self.set_state("paused", detail=f"Paused on {self.active.name}")
-            elif action == "resume":
-                self.set_state("streaming", detail=f"Streaming to {self.active.name}")
         except Exception as exc:
             log(f"transport {action} failed: {exc}", level="warn")
 

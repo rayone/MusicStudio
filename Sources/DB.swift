@@ -81,6 +81,7 @@ public class DB {
     public func fetchGenerations(limit: Int = 200) -> [GenerationHistoryItem] {
         queue.sync { _fetchGenerations(limit: limit) }
     }
+
     public func pendingJobCount() -> Int { queue.sync { _pendingJobCount() } }
     public func fetchQueueJobs() -> [QueueJobItem] { queue.sync { _fetchQueueJobs() } }
     public func cancelJob(id: Int) { queue.sync { _cancelJob(id: id) } }
@@ -119,6 +120,22 @@ public class DB {
         }
     }
 
+    private var elapsedCache: [String: Double] = [:]
+    private var elapsedCachedIds = Set<String>()
+
+    /// Median wall-clock seconds of a model's last 20 songs, cached until a generation completes.
+    /// Used for engines that pick their own length (YuE2), where seconds per audio second
+    /// cannot be applied to a requested length.
+    public func medianElapsedSeconds(modelId: String) -> Double? {
+        queue.sync {
+            if elapsedCachedIds.contains(modelId) { return elapsedCache[modelId] }
+            let value = _medianElapsed(modelId: modelId)
+            elapsedCachedIds.insert(modelId)
+            if let value { elapsedCache[modelId] = value }
+            return value
+        }
+    }
+
     /// Median seconds-of-compute per second-of-audio for a given model, from recorded generations.
     /// Median seconds-of-compute per second-of-audio, cached until a generation completes.
     public func calibratedSecondsPerAudioSecond(modelId: String) -> Double? {
@@ -135,18 +152,12 @@ public class DB {
         queue.sync {
             calibrationCache.removeAll(keepingCapacity: true)
             calibratedModelIds.removeAll(keepingCapacity: true)
+            elapsedCache.removeAll(keepingCapacity: true)
+            elapsedCachedIds.removeAll(keepingCapacity: true)
         }
     }
     public func fetchLyrics(forPromptId pid: String? = nil) -> [LyricSet] {
         queue.sync { _fetchLyrics(forPromptId: pid) }
-    }
-
-    /// FTS5-backed keyword search over prompts_fts (BM25 ranked). Returns prompt ids
-    /// (rowid == prompts.id) best-match first. Every whitespace term is required and
-    /// prefix-matched to preserve as-you-type behavior. Returns nil on error so callers
-    /// can fall back to substring search.
-    public func searchTemplateIDs(_ query: String) -> [Int]? {
-        queue.sync { _searchTemplateIDs(query) }
     }
 
     /// Insert one queued job on the shared WAL connection (serialized, busy-timeout aware).
@@ -161,46 +172,6 @@ public class DB {
     /// Current base for the next queued job: MAX(position)+1 among queued jobs.
     public func nextQueuedPosition() -> Int {
         queue.sync { _nextQueuedPosition() }
-    }
-
-    private func _searchTemplateIDs(_ query: String) -> [Int]? {
-        let terms = query
-            .lowercased()
-            .components(separatedBy: .whitespacesAndNewlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard !terms.isEmpty else { return [] }
-
-        // Quote each term to neutralize FTS5 syntax chars, then append * for prefix match.
-        // "term"* — a phrase-quoted prefix token. Every term is ANDed (all required).
-        let match = terms.map { term -> String in
-            let escaped = term.replacingOccurrences(of: "\"", with: "\"\"")
-            return "\"\(escaped)\"*"
-        }.joined(separator: " ")
-
-        let sql = "SELECT rowid FROM prompts_fts WHERE prompts_fts MATCH ? ORDER BY rank"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logDb(.error, "FTS prepare failed", String(cString: sqlite3_errmsg(db)))
-            return nil
-        }
-        defer { sqlite3_finalize(stmt) }
-        // SQLITE_TRANSIENT so SQLite copies the string.
-        let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(stmt, 1, match, -1, SQLITE_TRANSIENT)
-        var ids = [Int]()
-        while true {
-            let rc = sqlite3_step(stmt)
-            if rc == SQLITE_ROW {
-                ids.append(Int(sqlite3_column_int(stmt, 0)))
-            } else if rc == SQLITE_DONE {
-                break
-            } else {
-                logDb(.error, "FTS step failed", String(cString: sqlite3_errmsg(db)))
-                return nil
-            }
-        }
-        return ids
     }
 
     private func _nextQueuedPosition() -> Int {
@@ -389,7 +360,7 @@ public class DB {
         }
         sqlite3_finalize(kwStmt)
 
-        // Assemble caption/segment-derived fields and searchBlob per prompt.
+        // Assemble caption/segment-derived fields per prompt.
         for (pid, idx) in indexByPid {
             let lines = captionLines[pid] ?? []
             let flat = (flatText[pid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -401,18 +372,6 @@ public class DB {
             results[idx].caption_flat = flat
             results[idx].key_elements = keyEls[pid] ?? []
             results[idx].variations = vars[pid] ?? []
-
-            let pt = results[idx]
-            results[idx].searchBlob = ([
-                pt.title, pt.genre, pt.subgenre, pt.source, pt.vocal,
-                pt.key ?? "", pt.scale ?? "",
-                pt.time_signature, pt.vocal_register ?? "", pt.language,
-                pt.bpm.map { "\($0) bpm" } ?? "",
-                pt.tags.joined(separator: " "),
-                pt.moods.joined(separator: " "),
-                pt.instruments.joined(separator: " "),
-                pt.caption_flat.isEmpty ? pt.caption : pt.caption_flat
-            ].joined(separator: " ")).lowercased()
         }
 
         logDb(.debug, "Fetched prompt templates", "count=\(results.count)")
@@ -437,6 +396,91 @@ public class DB {
         return results
     }
 
+    private func _hasGenerationColumn(_ name: String) -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('generations') WHERE name=?", -1, &stmt, nil) == SQLITE_OK else { return false }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, name, -1, transient)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
+    public func songwriterLocalState() -> SongwriterLocalState { queue.sync { _songwriterLocalState() } }
+
+    private func _songwriterLocalState() -> SongwriterLocalState {
+        var state = SongwriterLocalState()
+        var stmt: OpaquePointer?
+        // songwriter_id arrived in schema v9; older databases have no linked renders.
+        if _hasGenerationColumn("songwriter_id"),
+           sqlite3_prepare_v2(db, "SELECT songwriter_id, songwriter_revision FROM generations WHERE songwriter_id IS NOT NULL",
+                              -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqlite3_column_text(stmt, 0) else { continue }
+                let revision = sqlite3_column_type(stmt, 1) == SQLITE_NULL ? -1 : Int(sqlite3_column_int64(stmt, 1))
+                state.generated[String(cString: id), default: []].insert(revision)
+            }
+        }
+        sqlite3_finalize(stmt)
+        stmt = nil
+        let jobs = """
+            SELECT json_extract(params, '$.songwriter_id'), json_extract(params, '$.songwriter_revision')
+            FROM jobs WHERE status IN ('queued', 'running') AND json_valid(params)
+        """
+        if sqlite3_prepare_v2(db, jobs, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqlite3_column_text(stmt, 0), sqlite3_column_type(stmt, 1) != SQLITE_NULL else { continue }
+                state.queued.insert("\(String(cString: id)):\(sqlite3_column_int64(stmt, 1))")
+            }
+        } else {
+            logDb(.error, "Could not read queued Songwriter takes", String(cString: sqlite3_errmsg(db)))
+        }
+        sqlite3_finalize(stmt)
+        return state
+    }
+
+    /// The Songwriter song a render came from: id, take, title and genre from its job's
+    /// params, else the id and take stored on the generation row.
+    public struct SongwriterLink: Equatable {
+        public let id: String
+        public let revision: Int
+        public let title: String?
+        public let genre: String?
+        public let subgenre: String?
+    }
+
+    public func songwriterLink(generationId: String) -> SongwriterLink? {
+        queue.sync { _songwriterLink(generationId: generationId) }
+    }
+
+    private func _songwriterLink(generationId: String) -> SongwriterLink? {
+        guard _hasGenerationColumn("songwriter_id"), let rowId = Int64(generationId) else { return nil }
+        let sql = """
+            SELECT COALESCE(json_extract(j.params, '$.songwriter_id'), g.songwriter_id),
+                   COALESCE(json_extract(j.params, '$.songwriter_revision'), g.songwriter_revision),
+                   json_extract(j.params, '$.songwriter_title'),
+                   json_extract(j.params, '$.genre'), json_extract(j.params, '$.subgenre')
+            FROM generations g LEFT JOIN jobs j ON j.id = g.job_id AND json_valid(j.params)
+            WHERE g.id = ?
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logDb(.error, "Could not read the Songwriter link", String(cString: sqlite3_errmsg(db)))
+            return nil
+        }
+        sqlite3_bind_int64(stmt, 1, rowId)
+        guard sqlite3_step(stmt) == SQLITE_ROW,
+              sqlite3_column_type(stmt, 1) != SQLITE_NULL,
+              let id = sqlite3_column_text(stmt, 0) else { return nil }
+        func optText(_ i: Int32) -> String? {
+            guard let p = sqlite3_column_text(stmt, i) else { return nil }
+            let value = String(cString: p)
+            return value.isEmpty ? nil : value
+        }
+        return SongwriterLink(id: String(cString: id), revision: Int(sqlite3_column_int64(stmt, 1)),
+                              title: optText(2), genre: optText(3), subgenre: optText(4))
+    }
+
     private func _fetchGenerations(limit: Int) -> [GenerationHistoryItem] {
         var results = [GenerationHistoryItem]()
         let hasEvaluationTable: Bool = {
@@ -456,21 +500,16 @@ public class DB {
             ? "LEFT JOIN songbench_evaluations e ON e.generation_id = g.id"
             : ""
         // The analysis column arrived in schema v10; tolerate older DBs that lack it.
-        let hasAnalysisColumn: Bool = {
-            var check: OpaquePointer?
-            defer { sqlite3_finalize(check) }
-            guard sqlite3_prepare_v2(
-                db,
-                "SELECT 1 FROM pragma_table_info('generations') WHERE name='analysis'",
-                -1, &check, nil
-            ) == SQLITE_OK else { return false }
-            return sqlite3_step(check) == SQLITE_ROW
-        }()
+        let hasAnalysisColumn = _hasGenerationColumn("analysis")
         let analysisColumn = hasAnalysisColumn ? "g.analysis" : "NULL"
+        let ratingColumn = _hasGenerationColumn("user_rating") ? "g.user_rating" : "NULL"
+        let titleColumn = _hasGenerationColumn("title") ? "g.title" : "NULL"
+        let audioDurationColumn = _hasGenerationColumn("audio_duration") ? "g.audio_duration" : "NULL"
         let query = """
             SELECT g.id, g.model_id, g.caption, g.lyrics, g.seed, g.duration, g.steps,
                    g.format, g.output_file, g.sidecar_file, g.size_mb, g.elapsed_sec,
-                   g.created_at, g.guidance, \(evaluationColumns), \(analysisColumn)
+                   g.created_at, g.guidance, \(evaluationColumns), \(analysisColumn), \(ratingColumn),
+                   \(titleColumn), \(audioDurationColumn)
             FROM generations g
             \(evaluationJoin)
             ORDER BY g.created_at DESC
@@ -540,6 +579,7 @@ public class DB {
                     let parsed = TrackAnalysis.parse(json)
                     return (parsed?.isEmpty ?? true) ? nil : parsed
                 }()
+                let title = optText(31)
                 results.append(GenerationHistoryItem(
                     id: id,
                     timestamp: dateStr,
@@ -556,7 +596,10 @@ public class DB {
                     size_mb: sizeMb,
                     elapsed_sec: elapsed,
                     songbench: songbench,
-                    analysis: analysis
+                    analysis: analysis,
+                    user_rating: sqlite3_column_type(stmt, 30) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 30),
+                    title: title,
+                    audio_duration: sqlite3_column_type(stmt, 32) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 32)
                 ))
             }
         }
@@ -588,6 +631,27 @@ public class DB {
         let mid = ratios.count / 2
         let median = ratios.count % 2 == 0 ? (ratios[mid - 1] + ratios[mid]) / 2.0 : ratios[mid]
         return median
+    }
+
+    private func _medianElapsed(modelId: String) -> Double? {
+        var values: [Double] = []
+        var stmt: OpaquePointer?
+        let q = """
+            SELECT elapsed_sec FROM generations
+            WHERE model_id = ? AND elapsed_sec > 0
+            ORDER BY created_at DESC LIMIT 20
+        """
+        if sqlite3_prepare_v2(db, q, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (modelId as NSString).utf8String, -1, nil)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                values.append(sqlite3_column_double(stmt, 0))
+            }
+        }
+        sqlite3_finalize(stmt)
+        guard !values.isEmpty else { return nil }
+        values.sort()
+        let mid = values.count / 2
+        return values.count % 2 == 0 ? (values[mid - 1] + values[mid]) / 2.0 : values[mid]
     }
     private func _pendingJobCount() -> Int {
         var count = 0

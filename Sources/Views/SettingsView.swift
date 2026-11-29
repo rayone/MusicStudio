@@ -119,6 +119,7 @@ public struct SettingsView: View {
         case .defaults: return Theme.cyan
         case .layout: return Theme.yellow
         case .storage: return Theme.green
+        case .plugins: return Theme.orange
         }
     }
 
@@ -169,6 +170,8 @@ public struct SettingsView: View {
                         LayoutSettingsSection(vm: vm)
                     case .storage:
                         StorageSettingsSection(vm: vm)
+                    case .plugins:
+                        PluginsSettingsSection(vm: vm, host: vm.plugins)
                     }
                 }
                 .padding(20)
@@ -189,6 +192,8 @@ public struct SettingsView: View {
             return "Modify workspace appearance, panel heights, console visibility, and header elements"
         case .storage:
             return "Storage locations, database management, and Apple Silicon hardware profile"
+        case .plugins:
+            return "Optional features that run in their own process: install, enable or remove them"
         }
     }
 }
@@ -688,7 +693,7 @@ struct ModelsSettingsSection: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Image(systemName: family.iconName)
-                            .foregroundColor(family == .minimax_music3 ? Theme.blue : Theme.purple)
+                            .foregroundColor(family.accentColor)
                         Text(family.displayName.uppercased())
                             .font(Theme.smallBold)
                             .foregroundColor(Theme.fg)
@@ -1078,133 +1083,54 @@ struct DefaultsSettingsSection: View {
             .cornerRadius(8)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
 
-            // Card 2: Duration & Generation Steps
+            // Card 2: Duration, only for engines that take a requested length. Steps, guidance and
+            // planning start from each engine's Default preset (Create tab › Preset).
+            let defaultSpec = ModelFamily.of(modelId: vm.defaultModelId)?.spec
             VStack(alignment: .leading, spacing: 14) {
-                Text("DURATION & INFERENCE STEPS")
+                Text("DURATION & BATCH SIZE")
                     .font(Theme.smallBold)
                     .foregroundColor(Theme.comment)
 
-                // Duration
+                if defaultSpec?.engine.supports.duration ?? true {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Default Duration")
+                                .font(Theme.smallMedium)
+                                .foregroundColor(Theme.fgDark)
+                            Spacer()
+                            Text("\(Int(vm.defaultDuration))s (\(StudioViewModel.humanDuration(vm.defaultDuration)))")
+                                .font(Theme.monoBody)
+                                .foregroundColor(Theme.cyan)
+                        }
+
+                        Slider(value: $vm.defaultDuration, in: defaultSpec?.durationRange ?? 10...360, step: 5)
+                            .tint(Theme.cyan)
+
+                        HStack(spacing: 6) {
+                            ForEach([30, 60, 90, 120, 180, 240, 300], id: \.self) { sec in
+                                Button("\(sec)s") { vm.defaultDuration = Double(sec) }
+                                    .buttonStyle(.plain)
+                                    .font(Theme.small)
+                                    .foregroundColor(Int(vm.defaultDuration) == sec ? Theme.cyan : Theme.comment)
+                            }
+                        }
+                    }
+                    Divider().background(Theme.border)
+                }
+
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Default Duration")
-                            .font(Theme.smallMedium)
-                            .foregroundColor(Theme.fgDark)
-                        Spacer()
-                        Text("\(Int(vm.defaultDuration))s (\(StudioViewModel.humanDuration(vm.defaultDuration)))")
-                            .font(Theme.monoBody)
-                            .foregroundColor(Theme.cyan)
-                    }
+                    Text("Default Batch Count")
+                        .font(Theme.smallMedium)
+                        .foregroundColor(Theme.fgDark)
 
-                    Slider(value: $vm.defaultDuration, in: 10...360, step: 5)
-                        .tint(Theme.cyan)
-
-                    HStack(spacing: 6) {
-                        ForEach([30, 60, 90, 120, 180, 240, 300], id: \.self) { sec in
-                            Button("\(sec)s") { vm.defaultDuration = Double(sec) }
-                                .buttonStyle(.plain)
-                                .font(Theme.small)
-                                .foregroundColor(Int(vm.defaultDuration) == sec ? Theme.cyan : Theme.comment)
-                        }
+                    Picker("", selection: $vm.defaultBatchCount) {
+                        Text("1 track").tag(1)
+                        Text("2 tracks").tag(2)
+                        Text("4 tracks").tag(4)
                     }
+                    .pickerStyle(.segmented)
                 }
-
-                Divider().background(Theme.border)
-
-                // Steps
-                HStack(spacing: 20) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("MiniMax Flow Steps")
-                                .font(Theme.smallMedium)
-                                .foregroundColor(Theme.fgDark)
-                            Spacer()
-                            Text("\(vm.defaultSteps)")
-                                .font(Theme.monoBody)
-                                .foregroundColor(Theme.purple)
-                        }
-
-                        Slider(value: Binding(
-                            get: { Double(vm.defaultSteps) },
-                            set: { vm.defaultSteps = Int($0) }
-                        ), in: 1...30, step: 1)
-                        .tint(Theme.purple)
-
-                        HStack(spacing: 6) {
-                            ForEach([10, 20, 25, 30], id: \.self) { st in
-                                Button("\(st)") { vm.defaultSteps = st }
-                                    .buttonStyle(.plain)
-                                    .font(Theme.small)
-                                    .foregroundColor(vm.defaultSteps == st ? Theme.purple : Theme.comment)
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Guidance Scale (CFG)")
-                                .font(Theme.smallMedium)
-                                .foregroundColor(Theme.fgDark)
-                            Spacer()
-                            Text(String(format: "%.1f", vm.defaultGuidance))
-                                .font(Theme.monoBody)
-                                .foregroundColor(Theme.yellow)
-                        }
-
-                        Slider(value: $vm.defaultGuidance, in: 1.0...4.0, step: 0.1)
-                            .tint(Theme.yellow)
-
-                        HStack(spacing: 6) {
-                            ForEach([1.0, 1.4, 1.7, 2.0, 2.5], id: \.self) { g in
-                                Button(String(format: "%.1f", g)) { vm.defaultGuidance = g }
-                                    .buttonStyle(.plain)
-                                    .font(Theme.small)
-                                    .foregroundColor(abs(vm.defaultGuidance - g) < 0.05 ? Theme.yellow : Theme.comment)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(14)
-            .background(Theme.bgFloat)
-            .cornerRadius(8)
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
-
-            // Card 3: Planning & Batch
-            VStack(alignment: .leading, spacing: 14) {
-                Text("AI PLANNING & BATCH SIZE")
-                    .font(Theme.smallBold)
-                    .foregroundColor(Theme.comment)
-
-                HStack(spacing: 20) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("YuE2 CoT Planning Mode")
-                            .font(Theme.smallMedium)
-                            .foregroundColor(Theme.fgDark)
-
-                        Picker("", selection: $vm.defaultCotMode) {
-                            ForEach(CoTMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Default Batch Count")
-                            .font(Theme.smallMedium)
-                            .foregroundColor(Theme.fgDark)
-
-                        Picker("", selection: $vm.defaultBatchCount) {
-                            Text("1 track").tag(1)
-                            Text("2 tracks").tag(2)
-                            Text("4 tracks").tag(4)
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(14)
             .background(Theme.bgFloat)
@@ -1397,7 +1323,7 @@ struct LayoutSettingsSection: View {
                 // ABC Editor Height
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("ABC Score Editor Height (YuE2)")
+                        Text("ABC Score Editor Height")
                             .font(Theme.smallMedium)
                             .foregroundColor(Theme.fgDark)
                         Spacer()
@@ -1710,13 +1636,15 @@ struct StorageSettingsSection: View {
                             .foregroundColor(Theme.cyan)
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("MiniMax Tier")
-                            .font(Theme.small)
-                            .foregroundColor(Theme.comment)
-                        Text(profile.recommendedMiniMaxVariant ?? "Unknown")
-                            .font(.system(size: 15, weight: .bold, design: .monospaced))
-                            .foregroundColor(Theme.yellow)
+                    ForEach(ModelFamily.allCases) { family in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(family.displayName) Tier")
+                                .font(Theme.small)
+                                .foregroundColor(Theme.comment)
+                            Text(ModelCatalog.recommendedModel(for: family, profile: profile)?.quantization ?? "Unknown")
+                                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                .foregroundColor(family.accentColor)
+                        }
                     }
                 }
                 .padding(10)

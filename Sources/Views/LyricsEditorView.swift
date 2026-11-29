@@ -98,9 +98,7 @@ public struct LyricsEditorView: View {
                     // Structure tag buttons inline on the header row
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            let tags = vm.selectedModelFamily == .yue2
-                                ? ["[Intro]", "[Verse]", "[Pre-Chorus]", "[Chorus]", "[Post-Chorus]", "[Bridge]", "[Instrumental]", "[Solo]", "[Outro]"]
-                                : ["[intro]", "[verse]", "[pre-chorus]", "[chorus]", "[post-chorus]", "[bridge]", "[instrumental]", "[solo]", "[outro]"]
+                            let tags = vm.engineSpec?.engine.lyric_tags ?? []
 
                             ForEach(tags, id: \.self) { tag in
                                 Button(tag) {

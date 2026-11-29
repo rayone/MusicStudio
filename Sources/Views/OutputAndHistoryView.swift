@@ -20,10 +20,10 @@ public struct AudioPlayerBarView: View {
         guard let path = vm.currentPlayingFile else { return "No track loaded" }
         let name = URL(fileURLWithPath: path).lastPathComponent
         if name.hasPrefix("musicstudio_preview_"), let track = vm.selectedTrack {
-            let trackName = URL(fileURLWithPath: track.output_file).lastPathComponent
-            return "\(trackName) · \(vm.loadedPlugin?.name ?? "effect") preview"
+            return "\(track.historyTitle) · \(vm.loadedPlugin?.name ?? "effect") preview"
         }
-        return name
+        if let track = vm.selectedTrack, track.output_file == path { return track.historyTitle }
+        return vm.history.first { $0.output_file == path }?.historyTitle ?? "Untitled"
     }
 
     public var body: some View {
@@ -256,12 +256,6 @@ public struct AudioPlayerBarView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
-
-    private func formatTime(_ sec: Double) -> String {
-        let m = Int(sec) / 60
-        let s = Int(sec) % 60
-        return String(format: "%d:%02d", m, s)
-    }
 }
 
 public struct OutputAndHistoryView: View {
@@ -303,28 +297,16 @@ public struct OutputAndHistoryView: View {
                 .help("Open Output Folder in Finder")
             }
 
-            // History tracks list
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    ForEach(vm.history) { item in
-                        historyRow(item)
-                    }
-
+            historyTable
+                .frame(minHeight: 180, maxHeight: .infinity)
+                .overlay {
                     if vm.history.isEmpty {
-                        VStack(spacing: 6) {
-                            Image(systemName: "music.note")
-                                .font(.system(size: 24))
-                                .foregroundColor(Theme.comment)
-                            Text("Add a song to the queue to render your first track.")
-                                .font(Theme.small)
-                                .foregroundColor(Theme.comment)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
+                        Text("Add a song to the queue to render your first track.")
+                            .font(Theme.small)
+                            .foregroundColor(Theme.comment)
+                            .allowsHitTesting(false)
                     }
                 }
-            }
-            .frame(minHeight: 180, maxHeight: .infinity)
 
 
             // Audio Player Bar
@@ -348,155 +330,207 @@ public struct OutputAndHistoryView: View {
         }
     }
 
-    private func historyRow(_ item: GenerationHistoryItem) -> some View {
-        let isCurrent = vm.currentPlayingFile == item.output_file
-        let isSelected = vm.selectedTrack?.id == item.id
-        let isYuE = item.model.lowercased().contains("yue2")
-        let modelShort = item.model.components(separatedBy: ":").last ?? item.model
-        return HStack(spacing: 8) {
-            Button(action: {
-                if isCurrent && vm.isPlayingAudio {
+    // Keep header and row widths identical; only Title grows with the available space.
+    private enum Col {
+        static let actions: CGFloat = 78
+        static let model: CGFloat = 85
+        static let eval: CGFloat = 54
+        static let score: CGFloat = 46
+        static let duration: CGFloat = 64
+        static let size: CGFloat = 60
+        static let created: CGFloat = 124
+        static let fixedWidth = actions + model + eval + score + duration + size + created
+    }
+
+    private var historyTable: some View {
+        GeometryReader { geometry in
+            let titleWidth = max(100, geometry.size.width - Col.fixedWidth)
+            ScrollView(.horizontal) {
+                VStack(spacing: 0) {
+                    tableHeader(titleWidth: titleWidth)
+                    Divider().background(Theme.border)
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(vm.history) { item in
+                                historyRow(item, titleWidth: titleWidth)
+                                Divider().background(Theme.border.opacity(0.45))
+                            }
+                        }
+                    }
+                }
+                .frame(width: titleWidth + Col.fixedWidth, height: geometry.size.height, alignment: .top)
+            }
+        }
+        .font(Theme.small)
+        .foregroundColor(Theme.fgDark)
+        .background(Theme.bgDark)
+        .cornerRadius(5)
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+    }
+
+    private func tableHeader(titleWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Text("Actions").frame(width: Col.actions, alignment: .center)
+            sortHeader("Title", keyPath: \.historyTitle, width: titleWidth)
+            sortHeader("Model", keyPath: \.historyModelName, width: Col.model)
+            sortHeader("Eval", keyPath: \.historyEvalScore, width: Col.eval)
+            sortHeader("Score", keyPath: \.historyScore, width: Col.score)
+            sortHeader("Duration", keyPath: \.historyDuration, width: Col.duration)
+            sortHeader("Size", keyPath: \.size_mb, width: Col.size)
+            sortHeader("Created", keyPath: \.timestamp, width: Col.created)
+        }
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundColor(Theme.comment)
+        .frame(height: 26)
+        .background(Theme.bgFloat)
+    }
+
+    private func sortHeader<Value: Comparable>(
+        _ title: String, keyPath: KeyPath<GenerationHistoryItem, Value>, width: CGFloat
+    ) -> some View {
+        let current = vm.historySortOrder.first
+        let isSorted = current?.keyPath == keyPath
+        return Button {
+            let order: SortOrder = isSorted && current?.order == .forward ? .reverse : .forward
+            vm.historySortOrder = [KeyPathComparator(keyPath, order: order)]
+        } label: {
+            HStack(spacing: 3) {
+                Text(title).lineLimit(1)
+                if isSorted {
+                    Image(systemName: current?.order == .reverse ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 7, weight: .bold))
+                }
+            }
+            .foregroundColor(isSorted ? Theme.purple : Theme.comment)
+            .padding(.horizontal, 4)
+            .frame(width: width, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func historyRow(_ item: GenerationHistoryItem, titleWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            rowActions(item).padding(.horizontal, 4).frame(width: Col.actions)
+            titleCell(item)
+                .padding(.horizontal, 4)
+                .frame(width: titleWidth, alignment: .leading)
+            Text(item.historyModelName)
+                .foregroundColor(ModelFamily.of(modelId: item.model)?.accentColor ?? Theme.cyan)
+                .lineLimit(1)
+                .help(item.model)
+                .padding(.horizontal, 4)
+                .frame(width: Col.model, alignment: .leading)
+            evaluationPill(item).frame(width: Col.eval, alignment: .leading)
+            UserScoreCell(rating: item.user_rating) { rating in
+                vm.setUserRating(rating, for: item)
+            }
+            .id(item.id)
+            .padding(.horizontal, 4)
+            .frame(width: Col.score)
+            Text(item.audio_duration.map(formatTime) ?? "—")
+                .help(item.audio_duration == nil ? "Audio length not measured yet"
+                      : (StudioViewModel.setsOwnLength(item.model) ? "The engine sets its own length"
+                                                                   : "Requested \(Int(item.duration))s"))
+                .monospacedDigit()
+                .padding(.horizontal, 4)
+                .frame(width: Col.duration, alignment: .leading)
+            Text(String(format: "%.1f MB", item.size_mb))
+                .monospacedDigit()
+                .padding(.horizontal, 4)
+                .frame(width: Col.size, alignment: .leading)
+            Text(item.timestamp)
+                .font(.system(size: 10, design: .monospaced))
+                .lineLimit(1)
+                .help(item.timestamp)
+                .padding(.horizontal, 4)
+                .frame(width: Col.created, alignment: .leading)
+        }
+        .padding(.vertical, 4)
+        .background(vm.selectedTrack?.id == item.id ? Theme.bgHighlight
+                    : (vm.currentPlayingFile == item.output_file ? Theme.green.opacity(0.08) : Theme.bgDark))
+        .contentShape(Rectangle())
+        .onTapGesture { vm.selectTrack(item) }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func titleCell(_ item: GenerationHistoryItem) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(item.historyTitle)
+                .foregroundColor(vm.currentPlayingFile == item.output_file ? Theme.green : Theme.fg)
+                .lineLimit(1)
+                .help(item.output_file)
+            Button {
+                vm.lockedSeedString = String(item.seed)
+                vm.isSeedLocked = true
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(String(item.seed), forType: .string)
+                vm.appendLog(component: .ui, level: .info, message: "Reused seed #\(item.seed) from generation", detail: "seed=\(item.seed)")
+            } label: {
+                Text(verbatim: String(item.seed))
+                    .font(Theme.mono)
+                    .foregroundColor(Theme.blue)
+            }
+            .buttonStyle(.plain)
+            .help("Copy and lock seed " + String(item.seed))
+        }
+    }
+
+    private func rowActions(_ item: GenerationHistoryItem) -> some View {
+        HStack(spacing: 5) {
+            Button {
+                if vm.currentPlayingFile == item.output_file && vm.isPlayingAudio {
                     vm.togglePlayPause()
                 } else {
                     vm.selectTrack(item)
                     vm.playAudio(path: item.output_file)
                 }
-            }) {
-                Image(systemName: (isCurrent && vm.isPlayingAudio) ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 22))
-                    .foregroundColor(isCurrent ? Theme.green : Theme.blue)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
+            } label: {
+                Image(systemName: vm.currentPlayingFile == item.output_file && vm.isPlayingAudio
+                      ? "pause.fill" : "play.fill")
+                    .foregroundColor(Theme.green)
             }
-            .buttonStyle(.plain)
+            .help("Play / pause")
+            .accessibilityLabel("Play / pause")
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(URL(fileURLWithPath: item.output_file).lastPathComponent)
-                        .font(Theme.smallMedium)
-                        .foregroundColor(isCurrent ? Theme.green : Theme.fg)
-                        .lineLimit(1)
-
-                    Text(modelShort)
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(isYuE ? Theme.purple : Theme.cyan)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background((isYuE ? Theme.purple : Theme.cyan).opacity(0.15))
-                        .cornerRadius(3)
-
-                    if let sidecar = item.sidecar_file, !sidecar.isEmpty {
-                        Button(action: {
-                            if let score = try? String(contentsOfFile: sidecar, encoding: .utf8) {
-                                vm.abcScoreText = score
-                            }
-                        }) {
-                            HStack(spacing: 2) {
-                                Image(systemName: "music.quarternote.3")
-                                Text("ABC")
-                            }
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(Theme.yellow)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Theme.yellow.opacity(0.15))
-                            .cornerRadius(3)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Load generated ABC score into editor")
-                    }
-
-                    evaluationPill(item)
-                }
-
-                HStack(spacing: 8) {
-                    Text("\(Int(item.duration))s • \(item.steps)st")
-                        .font(Theme.mono)
-                        .foregroundColor(Theme.comment)
-                    Text(String(format: "%.1f MB", item.size_mb))
-                        .font(Theme.mono)
-                        .foregroundColor(Theme.comment)
-
-                    // Seed display and reuse (FR-010)
-                    Button(action: {
-                        vm.lockedSeedString = String(item.seed)
-                        vm.isSeedLocked = true
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(String(item.seed), forType: .string)
-                        vm.appendLog(component: .ui, level: .info, message: "Reused seed #\(item.seed) from generation", detail: "seed=\(item.seed)")
-                    }) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "number")
-                                .font(.system(size: 8))
-                            Text("\(item.seed)")
-                                .font(Theme.mono)
-                        }
-                        .foregroundColor(Theme.blue)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Theme.bgHighlight)
-                        .cornerRadius(3)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Click to copy and lock seed #\(item.seed)")
-
-                    Text(item.timestamp)
-                        .font(Theme.small)
-                        .foregroundColor(Theme.comment)
-                }
-            }
-
-            Spacer()
-
-            Button(action: {
+            Button {
                 vm.loadFromHistory(item)
-            }) {
-                Image(systemName: "arrow.uturn.left.circle")
-                    .font(Theme.small)
+            } label: {
+                Image(systemName: "arrow.uturn.left")
                     .foregroundColor(Theme.blue)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("Reload this song's settings (model, caption, lyrics, seed, params, ABC) into the Create tab")
+            .help("Reload this song's settings into the Create tab")
+            .accessibilityLabel("Reload settings")
 
-            Button(action: {
+            Button {
                 NSWorkspace.shared.selectFile(item.output_file, inFileViewerRootedAtPath: "")
-            }) {
+            } label: {
                 Image(systemName: "folder")
-                    .font(Theme.small)
-                    .foregroundColor(Theme.comment)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                    .foregroundColor(Theme.cyan)
             }
-            .buttonStyle(.plain)
             .help("Reveal file in Finder")
+            .accessibilityLabel("Reveal file")
 
-            Button(action: {
+            Button {
                 itemToDelete = item
                 showDeleteConfirm = true
-            }) {
+            } label: {
                 Image(systemName: "trash")
-                    .font(Theme.small)
-                    .foregroundColor(Theme.comment)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                    .foregroundColor(Theme.red)
             }
-            .buttonStyle(.plain)
             .help("Delete track")
+            .accessibilityLabel("Delete track")
         }
-        .padding(6)
-        .background(isSelected ? Theme.purple.opacity(0.14) : (isCurrent ? Theme.green.opacity(0.08) : Theme.bgDark))
-        .cornerRadius(6)
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(isSelected ? Theme.purple.opacity(0.5) : (isCurrent ? Theme.green.opacity(0.3) : Theme.border.opacity(0.4)), lineWidth: 1))
-        .contentShape(Rectangle())
-        .onTapGesture { vm.selectTrack(item) }
+        .font(.system(size: 12))
+        .buttonStyle(.plain)
     }
     @ViewBuilder
     private func evaluationPill(_ item: GenerationHistoryItem) -> some View {
         let evaluation = item.songbench
+        let progress = Int(item.id).flatMap { vm.evalProgress[$0] }
         let isBusy = vm.isEvaluationRunning
-        let retryHelp = isBusy ? "Another evaluation is already running" : "Run SongBench evaluation"
+        let retryHelp = !vm.isSongBenchInstalled ? "Install SongBench in Settings › Plugins"
+            : isBusy ? "Another evaluation is already running" : "Run SongBench evaluation"
 
         Button(action: {
             if evaluation?.status == "completed" {
@@ -506,15 +540,15 @@ public struct OutputAndHistoryView: View {
             }
         }) {
             HStack(spacing: 3) {
-                if evaluation?.status == "installing" || evaluation?.status == "evaluating" {
+                if progress != nil {
                     ProgressView()
                         .controlSize(.mini)
                         .frame(width: 10, height: 10)
-                } else {
+                } else if evaluation?.status != "completed" {
                     Image(systemName: evaluationIcon(evaluation))
                         .font(.system(size: 8, weight: .bold))
                 }
-                Text(evaluationLabel(evaluation, generationId: Int(item.id)))
+                Text(progress ?? evaluationLabel(evaluation))
                     .font(.system(size: 9, weight: .bold))
             }
             .foregroundColor(evaluationColor(evaluation))
@@ -539,21 +573,14 @@ public struct OutputAndHistoryView: View {
     private func evaluationIcon(_ evaluation: SongBenchEvaluation?) -> String {
         switch evaluation?.status {
         case "failed": return "exclamationmark.triangle.fill"
-        case "completed": return "star.fill"
         default: return "chart.bar.xaxis"
         }
     }
 
-    private func evaluationLabel(_ evaluation: SongBenchEvaluation?, generationId: Int?) -> String {
+    private func evaluationLabel(_ evaluation: SongBenchEvaluation?) -> String {
         switch evaluation?.status {
-        case "installing":
-            if vm.evaluatingGenerationId == generationId, !vm.evalInstallStage.isEmpty {
-                return "\(vm.evalInstallStage) \(Int(vm.evalInstallFraction * 100))%"
-            }
-            return "Installing"
-        case "evaluating": return "Scoring"
         case "failed": return "Eval failed"
-        case "completed": return String(format: "%.1f/10", evaluation?.overall ?? 0)
+        case "completed": return String(format: "%.1f", evaluation?.overall ?? 0)
         default: return "Eval"
         }
     }
@@ -629,5 +656,89 @@ private struct SongBenchPopoverView: View {
         if overall >= 8 { return Theme.green }
         if overall >= 6 { return Theme.yellow }
         return Theme.orange
+    }
+}
+
+/// Minutes and seconds, truncated like the player bar so both show the same length.
+fileprivate func formatTime(_ sec: Double) -> String {
+    let m = Int(sec) / 60
+    let s = Int(sec) % 60
+    return String(format: "%d:%02d", m, s)
+}
+
+private extension GenerationHistoryItem {
+    var historyTitle: String { title ?? "Untitled" }
+    var historyModelName: String { model.components(separatedBy: ":").last ?? model }
+    // Missing values sort before rated tracks ascending, after them descending.
+    var completedEvalScore: Double? { songbench?.status == "completed" ? songbench?.overall : nil }
+    var historyEvalScore: Double { completedEvalScore ?? -.infinity }
+    var historyScore: Double { user_rating ?? -.infinity }
+    var historyDuration: Double { audio_duration ?? -1 }
+}
+
+/// Score cell: the listener's own rating, 0.0-10.0, separate from the Eval (SongBench)
+/// score. Clicking it turns the cell into an input box; Return or clicking away saves,
+/// Escape cancels, and a blank box clears it. Invalid input is never saved: Return keeps
+/// the box open, clicking away restores the saved value.
+private struct UserScoreCell: View {
+    let rating: Double?
+    let save: (Double?) -> Void
+    @State private var isEditing = false
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespaces) }
+    private var entered: Double? {
+        guard let value = Double(trimmed), UserRating.isValid(value) else { return nil }
+        return (value * 10).rounded() / 10
+    }
+    /// Blank is valid: saving it clears the rating.
+    private var isValid: Bool { trimmed.isEmpty || entered != nil }
+
+    var body: some View {
+        if isEditing {
+            TextField("0.0", text: $text)
+                .textFieldStyle(.plain)
+                .monospacedDigit()
+                .padding(.horizontal, 3)
+                .padding(.vertical, 2)
+                .background(Theme.bgFloat)
+                .cornerRadius(3)
+                .overlay(RoundedRectangle(cornerRadius: 3).stroke(isValid ? Theme.blue : Theme.red, lineWidth: 1))
+                .foregroundColor(isValid ? Theme.yellow : Theme.red)
+                .focused($focused)
+                .accessibilityLabel("Your score")
+                .help(isValid ? "Your score, 0.0–10.0. Return saves, Escape cancels, blank clears it."
+                      : "Enter a number from 0.0 to 10.0 with at most one decimal.")
+                .onAppear { DispatchQueue.main.async { focused = true } }
+                .onSubmit { if isValid { finish(saving: true) } }
+                .onExitCommand { finish(saving: false) }
+                .onChange(of: focused) { _, isFocused in
+                    if !isFocused && isEditing { finish(saving: isValid) }
+                }
+        } else {
+            Button(action: begin) {
+                Text(rating.map { String(format: "%.1f", $0) } ?? "—")
+                    .monospacedDigit()
+                    .foregroundColor(rating == nil ? Theme.comment : Theme.yellow)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Score")
+            .help(rating.map { String(format: "Your score %.1f, also saved in the MP3. Click to edit.", $0) }
+                  ?? "Click to add your score (0.0–10.0).")
+        }
+    }
+
+    private func begin() {
+        text = rating.map { String(format: "%g", $0) } ?? ""
+        isEditing = true
+    }
+
+    private func finish(saving: Bool) {
+        guard isEditing else { return }
+        isEditing = false
+        if saving, entered != rating { save(entered) }
     }
 }

@@ -3,6 +3,7 @@ import AppKit
 
 public struct ContentView: View {
     @ObservedObject var vm: StudioViewModel
+    @State private var showModelPicker = false
 
     public init(vm: StudioViewModel) {
         self.vm = vm
@@ -154,63 +155,13 @@ public struct ContentView: View {
 
             Divider().frame(height: 14)
 
-            // Model Selection Menu
-            Menu {
-                let minimaxModels = ModelCatalog.models(for: .minimax_music3).filter { vm.isModelDisplayed(id: $0.id) }
-                if !minimaxModels.isEmpty {
-                    Section(header: Text("MiniMax Music 3")) {
-                        ForEach(minimaxModels) { m in
-                            Button(action: {
-                                vm.selectModel(id: m.id)
-                            }) {
-                                HStack {
-                                    if vm.selectedModel == m.id {
-                                        Text("✓")
-                                    }
-                                    Text(m.name)
-                                    if m.recommended { Text("★") }
-                                    if m.isAvailableLocally {
-                                        Text("(Ready)")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let yueModels = ModelCatalog.models(for: .yue2).filter { vm.isModelDisplayed(id: $0.id) }
-                if !yueModels.isEmpty {
-                    Section(header: Text("YuE2-3B")) {
-                        ForEach(yueModels) { m in
-                            Button(action: {
-                                vm.selectModel(id: m.id)
-                            }) {
-                                HStack {
-                                    if vm.selectedModel == m.id {
-                                        Text("✓")
-                                    }
-                                    Text(m.name)
-                                    if m.recommended { Text("★") }
-                                    if m.isAvailableLocally {
-                                        Text("(Ready)")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Divider()
-
-                Button("Manage Models in Settings…") {
-                    vm.settingsTab = .models
-                    vm.showSettingsSheet = true
-                }
-            } label: {
+            // Model selection. A panel rather than a native menu: native menu items cannot
+            // be coloured, and their multi-part labels lost the selected model's name.
+            Button(action: { showModelPicker.toggle() }) {
                 HStack(spacing: 4) {
                     Image(systemName: "cpu")
                         .font(.system(size: 10))
-                        .foregroundColor(vm.selectedModelFamily == .yue2 ? Theme.yellow : Theme.blue)
+                        .foregroundColor(vm.selectedModelFamily.accentColor)
                     Text(vm.modelNames[vm.selectedModel] ?? vm.selectedModel.components(separatedBy: ":").last ?? vm.selectedModel)
                         .font(Theme.smallMedium)
                         .foregroundColor(Theme.fg)
@@ -223,8 +174,13 @@ public struct ContentView: View {
                 .padding(.vertical, 3)
                 .background(Theme.bgDark)
                 .cornerRadius(4)
+                .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
+            .buttonStyle(.plain)
+            .help("Choose the model")
+            .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
+                ModelPickerView(vm: vm) { showModelPicker = false }
+            }
             .frame(minWidth: 130, idealWidth: 160, maxWidth: 190)
             .layoutPriority(1)
 
@@ -402,5 +358,86 @@ public struct ContentView: View {
         .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
         .background(Theme.bgFloat)
+    }
+}
+
+/// Header model list. The selected model is always listed, even when hidden in
+/// Settings > Models, and is shown in green with a checkmark.
+struct ModelPickerView: View {
+    @ObservedObject var vm: StudioViewModel
+    let dismiss: () -> Void
+    @State private var hoveredId: String?
+
+    private func sectionTitle(_ family: ModelFamily) -> String { family.displayName }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(ModelFamily.allCases) { family in
+                let models = ModelCatalog.models(for: family)
+                    .filter { vm.isModelDisplayed(id: $0.id) || $0.id == vm.selectedModel }
+                if !models.isEmpty {
+                    Text(sectionTitle(family).uppercased())
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(Theme.comment)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 6)
+                    ForEach(models) { row($0) }
+                }
+            }
+            Divider().background(Theme.border).padding(.vertical, 4)
+            Button {
+                dismiss()
+                vm.settingsTab = .models
+                vm.showSettingsSheet = true
+            } label: {
+                Text("Manage Models in Settings…")
+                    .font(Theme.smallMedium)
+                    .foregroundColor(hoveredId == "settings" ? Theme.fg : Theme.fgDark)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(hoveredId == "settings" ? Theme.bgHighlight : Color.clear)
+                    .cornerRadius(4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveredId = $0 ? "settings" : (hoveredId == "settings" ? nil : hoveredId) }
+        }
+        .padding(8)
+        .frame(width: 300)
+        .background(Theme.bgFloat)
+    }
+
+    private func row(_ model: ModelDefinition) -> some View {
+        let selected = vm.selectedModel == model.id
+        let hovered = hoveredId == model.id
+        return Button {
+            vm.selectModel(id: model.id)
+            dismiss()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .opacity(selected ? 1 : 0)
+                Text(model.name).lineLimit(1)
+                if model.recommended {
+                    Text("★").foregroundColor(Theme.yellow)
+                }
+                Spacer(minLength: 8)
+                if model.isAvailableLocally {
+                    Text("Ready")
+                        .font(Theme.small)
+                        .foregroundColor(selected ? Theme.green : Theme.comment)
+                }
+            }
+            .font(Theme.smallMedium)
+            .foregroundColor(selected ? Theme.green : Theme.fg)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(selected ? Theme.green.opacity(hovered ? 0.2 : 0.12) : (hovered ? Theme.bgHighlight : Color.clear))
+            .cornerRadius(4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .onHover { hoveredId = $0 ? model.id : (hoveredId == model.id ? nil : hoveredId) }
     }
 }

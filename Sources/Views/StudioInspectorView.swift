@@ -81,7 +81,7 @@ public struct StudioInspectorView: View {
                 Text(String(format: "%.1f MB", item.size_mb))
                     .font(Theme.mono)
                     .foregroundColor(Theme.comment)
-                Text("\(Int(item.duration))s")
+                Text(item.audio_duration.map { "\(Int($0))s" } ?? "—")
                     .font(Theme.mono)
                     .foregroundColor(Theme.comment)
             }
@@ -153,7 +153,8 @@ public struct StudioInspectorView: View {
             "seed": String(item.seed),
             "steps": String(item.steps),
             "guidance": String(format: "%.2f", item.guidance),
-            "duration_s": String(Int(item.duration)),
+            "duration_s": item.audio_duration.map { String(Int($0)) } ?? "—",
+            "requested_duration_s": String(Int(item.duration)),
         ]
         if let sb = item.songbench, let overall = sb.overall {
             basics["songbench_overall"] = String(format: "%.2f", overall)

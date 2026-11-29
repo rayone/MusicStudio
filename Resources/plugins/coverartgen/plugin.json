@@ -1,0 +1,23 @@
+{
+  "id": "coverartgen",
+  "name": "CoverArtGen",
+  "version": "1.1.0",
+  "protocol": 1,
+  "description": "Draws a square cover from a song file's own tags with Z-Image-Turbo (4-bit, on this Mac) and saves it into the file as its front cover.",
+  "capabilities": ["cover.generate"],
+  "run": ["venv/bin/python3", "src/plugin.py", "serve"],
+  "setup": ["venv/bin/python3", "src/plugin.py", "setup"],
+  "python": "3.12",
+  "platform": {"os": "macos", "arch": "arm64", "min_os": "14.0"},
+  "license": {
+    "name": "Apache License 2.0 (Z-Image-Turbo), MIT (mflux)",
+    "file": "Z_IMAGE_LICENSE.txt",
+    "commercial_use": true,
+    "summary": "Apache-2.0 model weights; commercial use allowed."
+  },
+  "models": [
+    {"repo": "mflux-community/z-image-turbo-mflux-q4", "revision": "f427e257d8e6ffa03edd4d9ac554a05809da456c", "bytes": 5902983962},
+    {"repo": "bunnycore/Z-Art-2.1", "revision": "62bd545365203bed671ee42ebf523c580ad0ff88", "bytes": 198509280}
+  ],
+  "memory_estimate_bytes": 15000000000
+}

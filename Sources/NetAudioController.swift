@@ -77,11 +77,10 @@ public final class NetAudioController: ObservableObject {
     // MARK: - Process plumbing
     private let pythonBin: String
     private let scriptPath: String
-    private let homePath: String
+    private let environment: [String: String]
     private var process: Process?
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
-    private var stdoutBuffer = Data()
 
     /// Loopback endpoints announced by the sidecar's `ready` event.
     public private(set) var feedPort: Int = 0
@@ -92,10 +91,10 @@ public final class NetAudioController: ObservableObject {
 
     private var logHandler: ((LogComponent, LogLevel, String, String) -> Void)?
 
-    public init(pythonBin: String, scriptPath: String, homePath: String) {
+    public init(pythonBin: String, scriptPath: String, environment: [String: String]) {
         self.pythonBin = pythonBin
         self.scriptPath = scriptPath
-        self.homePath = homePath
+        self.environment = environment
         self.scanRanges = UserDefaults.standard.string(forKey: Self.kScanRanges) ?? ""
         self.savedReceiverID = UserDefaults.standard.string(forKey: Self.kSavedReceiver)
     }
@@ -114,10 +113,7 @@ public final class NetAudioController: ObservableObject {
         task.executableURL = URL(fileURLWithPath: pythonBin)
         task.arguments = [scriptPath, "netaudio"]
 
-        var env = ProcessInfo.processInfo.environment
-        env["PYTHONUNBUFFERED"] = "1"
-        env["MUSICSTUDIO_HOME"] = homePath
-        task.environment = env
+        task.environment = environment
 
         let inPipe = Pipe()
         let outPipe = Pipe()
@@ -126,17 +122,13 @@ public final class NetAudioController: ObservableObject {
         // Keep stderr off our JSON channel; send it to the app's stderr for debugging.
         task.standardError = FileHandle.standardError
 
-        let outHandle = outPipe.fileHandleForReading
-        outHandle.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            Task { @MainActor in self?.ingest(data) }
+        LineReader.attach(to: outPipe) { [weak self] lines in
+            lines.forEach { self?.handleLine(Data($0.utf8)) }
         }
 
         task.terminationHandler = { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                outHandle.readabilityHandler = nil
                 self.process = nil
                 self.stdinPipe = nil
                 self.stdoutPipe = nil
@@ -298,17 +290,6 @@ public final class NetAudioController: ObservableObject {
     }
 
     // MARK: - stdout parsing
-
-    private func ingest(_ data: Data) {
-        stdoutBuffer.append(data)
-        // Split on newlines; keep any trailing partial line buffered.
-        while let nl = stdoutBuffer.firstIndex(of: 0x0A) {
-            let lineData = stdoutBuffer.subdata(in: stdoutBuffer.startIndex..<nl)
-            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...nl)
-            guard !lineData.isEmpty else { continue }
-            handleLine(lineData)
-        }
-    }
 
     private func handleLine(_ lineData: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],

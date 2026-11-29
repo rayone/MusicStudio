@@ -62,9 +62,11 @@ share a `take_group`:
 - A standalone song is a group of one: `take_group == song_id`, `take_number == 1`, `take_count == 1`.
 - `take_id` (`"<song_id>:<revision>"`) stays a stable per-row identity for client list selection.
 
-MusicStudio groups rows by `take_group`, labels them `"<title> (Take <take_number> of
-<take_count>)"` (omitting the suffix when `take_count == 1`), and offers "Queue all N takes" (one group)
-and "Queue all N" (the entire list).
+MusicStudio follows `next_cursor` until it is `null`, so every page is loaded. It groups rows by
+`take_group` under one song header labelled with the title and take count; each row is labelled
+`"Take <take_number> of <take_count>"`. Rows are filtered by local render status (new, updated,
+queued, generated; "not generated" by default), and every queue action queues exactly the rows
+currently shown: one take, one song's visible takes, or the whole filtered list.
 
 Response:
 

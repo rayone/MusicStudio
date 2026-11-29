@@ -1,5 +1,13 @@
 import Foundation
 
+// MARK: - User rating: 0.0-10.0 in steps of 0.1 (SQL CHECK from migration v16; MP3: ID3 POPM)
+public enum UserRating {
+    public static let range: ClosedRange<Double> = 0...10
+    public static func isValid(_ v: Double) -> Bool {
+        v.isFinite && range.contains(v) && abs(v * 10 - (v * 10).rounded()) < 1e-6
+    }
+}
+
 // MARK: - CoT Mode for YuE2
 public enum CoTMode: String, CaseIterable, Identifiable, Codable {
     case full = "full"
@@ -62,6 +70,8 @@ public enum LogComponent: String, CaseIterable, Codable, Sendable {
     case db, search, embed, template, lyrics, abc, fs
     // Network audio output / casting
     case netaudio
+    // Plugins (SongBench, cover art)
+    case plugin
 
     public var displayName: String {
         rawValue.uppercased()
@@ -164,8 +174,6 @@ public struct PromptTemplate: Identifiable, Codable, Hashable, Sendable {
     public var key_elements: [String]
     public var variations: [String]
     public var pro_tip: String
-    public var searchBlob: String = ""
-    public var similarity: Double? = nil
     public var is_user: Bool = false
     public init(
         id: String,
@@ -191,8 +199,6 @@ public struct PromptTemplate: Identifiable, Codable, Hashable, Sendable {
         key_elements: [String] = [],
         variations: [String] = [],
         pro_tip: String = "",
-        searchBlob: String = "",
-        similarity: Double? = nil,
         is_user: Bool = false
     ) {
         self.id = id
@@ -218,8 +224,6 @@ public struct PromptTemplate: Identifiable, Codable, Hashable, Sendable {
         self.key_elements = key_elements
         self.variations = variations
         self.pro_tip = pro_tip
-        self.searchBlob = searchBlob
-        self.similarity = similarity
         self.is_user = is_user
     }
 }
@@ -361,6 +365,34 @@ public struct SongwriterSongList: Codable {
     public let next_cursor: String?
 }
 
+/// Where a Songwriter take stands in this MusicStudio library.
+public enum SongwriterTakeStatus: Hashable, Sendable {
+    /// No local render of this take exists.
+    case notGenerated
+    /// Rendered at an earlier revision; the current revision has not been rendered.
+    case changed
+    /// A queued or running job will render it.
+    case queued
+    /// The current revision has a local render.
+    case generated
+}
+
+/// Songwriter takes this library has rendered or queued, read from the local database.
+public struct SongwriterLocalState: Equatable, Sendable {
+    /// Song id -> revisions with a local render (-1 when the revision was not recorded).
+    public var generated: [String: Set<Int>] = [:]
+    /// "songId:revision" keys of queued or running jobs.
+    public var queued: Set<String> = []
+
+    public init() {}
+
+    public func status(of songId: String, revision: Int) -> SongwriterTakeStatus {
+        if queued.contains("\(songId):\(revision)") { return .queued }
+        guard let revisions = generated[songId] else { return .notGenerated }
+        return revisions.contains(revision) || revisions.contains(-1) ? .generated : .changed
+    }
+}
+
 public struct SongwriterCreative: Codable, Hashable {
     public let caption: String
     public let lyrics: String
@@ -381,13 +413,8 @@ public struct SongwriterCreative: Codable, Hashable {
 public struct SongwriterModelInput: Codable, Hashable {
     public let caption: String?
     public let style: String?
-    public let lyrics: String
+    public let lyrics: String?
     public let abc_score: String?
-}
-
-public struct SongwriterModelInputs: Codable, Hashable {
-    public let minimax: SongwriterModelInput?
-    public let yue2: SongwriterModelInput?
 }
 
 public struct SongwriterSongDetail: Codable, Hashable {
@@ -397,7 +424,7 @@ public struct SongwriterSongDetail: Codable, Hashable {
     public let summary: String
     public let status: String
     public let creative: SongwriterCreative?
-    public let model_inputs: SongwriterModelInputs?
+    public let model_inputs: [String: SongwriterModelInput]?
     public let created_at: String?
     public let updated_at: String
     // v6 flat fields
@@ -417,20 +444,35 @@ public struct SongwriterSongDetail: Codable, Hashable {
 
     public var resolvedId: String { id }
     public var resolvedTitle: String { title }
-    public var resolvedYue2Style: String {
-        engine_prompts?["yue2"] ?? model_inputs?.yue2?.style ?? creative?.caption ?? ""
+    /// This engine's prompt: its `engine_prompts` entry, else its legacy `model_inputs` entry
+    /// (a style line for tagline engines, a caption otherwise), else the song's caption.
+    func resolvedPrompt(for spec: EngineSpec?) -> String {
+        let key = spec?.songwriterKey ?? ""
+        if let prompt = engine_prompts?[key] { return prompt }
+        let input = model_inputs?[key]
+        let legacy = spec?.usesTagline == true ? (input?.style ?? input?.caption) : (input?.caption ?? input?.style)
+        return legacy ?? creative?.caption ?? ""
     }
-    public var resolvedMinimaxCaption: String {
-        engine_prompts?["minimax"] ?? model_inputs?.minimax?.caption ?? creative?.caption ?? ""
+    /// Legacy per-engine inputs in key order, so results never depend on dictionary order.
+    private var legacyInputs: [SongwriterModelInput] {
+        (model_inputs ?? [:]).sorted { $0.key < $1.key }.map(\.value)
     }
-    public var resolvedLyrics: String {
-        lyrics ?? model_inputs?.yue2?.lyrics ?? model_inputs?.minimax?.lyrics ?? creative?.lyrics ?? ""
+    /// The song's lyrics: the flat field, else this engine's legacy entry, else any entry.
+    func resolvedLyrics(for spec: EngineSpec?) -> String {
+        lyrics ?? model_inputs?[spec?.songwriterKey ?? ""]?.lyrics
+            ?? legacyInputs.compactMap(\.lyrics).first ?? creative?.lyrics ?? ""
     }
     public var resolvedAbcScore: String {
-        abc_score ?? model_inputs?.yue2?.abc_score ?? ""
+        abc_score ?? legacyInputs.compactMap(\.abc_score).first ?? ""
     }
     public var resolvedInstrumental: Bool {
         instrumental ?? creative?.instrumental ?? false
+    }
+    /// Genre and subgenre as Songwriter sent them (v6 flat fields, else legacy `creative`).
+    public var resolvedGenre: String { Self.firstText(genre, creative?.genre) }
+    public var resolvedSubgenre: String { Self.firstText(subgenre, creative?.subgenre) }
+    private static func firstText(_ values: String?...) -> String {
+        values.compactMap { $0?.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
     }
     public var resolvedDurationSec: Double? {
         duration_hint_sec ?? creative?.duration_hint_sec
@@ -455,7 +497,7 @@ public struct SongwriterSongDetail: Codable, Hashable {
             ?? ""
         self.status = (try? container.decode(String.self, forKey: .status)) ?? "ready"
         self.creative = try? container.decode(SongwriterCreative.self, forKey: .creative)
-        self.model_inputs = try? container.decode(SongwriterModelInputs.self, forKey: .model_inputs)
+        self.model_inputs = try? container.decode([String: SongwriterModelInput].self, forKey: .model_inputs)
         self.created_at = try? container.decode(String.self, forKey: .created_at)
         self.updated_at = (try? container.decode(String.self, forKey: .updated_at)) ?? ""
         self.lyrics = try? container.decode(String.self, forKey: .lyrics)
@@ -554,7 +596,9 @@ public struct TrackAnalysis: Codable, Hashable, Sendable {
         }
         var std = [String: String]()
         for (k, v) in obj where !groupKeys.contains(k) && !(v is [String: Any]) {
-            std[k] = String(describing: v)
+            // Multi-value tags (genre) arrive as arrays; show them as one list.
+            std[k] = (v as? [Any]).map { $0.map { String(describing: $0) }.joined(separator: ", ") }
+                ?? String(describing: v)
         }
         return TrackAnalysis(
             standard: std, gen: strMap(obj["gen"]), target: strMap(obj["target"]),
@@ -764,6 +808,10 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
     public var elapsed_sec: Double
     public var songbench: SongBenchEvaluation?
     public var analysis: TrackAnalysis?
+    public var user_rating: Double?
+    public var title: String?
+    /// Measured length of the delivered file; `duration` is the requested length.
+    public var audio_duration: Double?
 
     public init(
         id: String,
@@ -781,7 +829,10 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
         size_mb: Double = 0.0,
         elapsed_sec: Double = 0.0,
         songbench: SongBenchEvaluation? = nil,
-        analysis: TrackAnalysis? = nil
+        analysis: TrackAnalysis? = nil,
+        user_rating: Double? = nil,
+        title: String? = nil,
+        audio_duration: Double? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -799,6 +850,9 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
         self.elapsed_sec = elapsed_sec
         self.songbench = songbench
         self.analysis = analysis
+        self.user_rating = user_rating
+        self.title = title
+        self.audio_duration = audio_duration
     }
 }
 
@@ -846,6 +900,8 @@ public struct EventMessage: Codable {
     public var processed: Int?
     public var job_id: Int?
     public var generation_id: Int?
+    /// `post_process`: the worker's request number, echoed back in the app's reply.
+    public var request: Int?
     public var evaluation: SongBenchEvaluation?
     public var index: Int?
     public var total: Int?

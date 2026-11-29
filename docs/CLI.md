@@ -15,7 +15,7 @@ STUDIO=/Applications/MusicStudio.app/Contents/Resources/studio.py   # or Resourc
 "$PY" "$STUDIO" models
 ```
 
-The script must stay next to its bundled resources (`songbench/`, `catalog.json`, `embeddings.npy`), so run it from the app bundle or the repo's `Resources/` folder rather than copying it elsewhere.
+The script must stay next to its bundled resources (`songbench/`, `engines/*/plugin.json`, `embeddings.npy`), so run it from the app bundle or the repo's `Resources/` folder rather than copying it elsewhere.
 
 Global flags go before the subcommand:
 
@@ -34,7 +34,7 @@ Exit status is 0 on success and non-zero on failure (1 for most errors; `songben
 
 | Variable | Default | Used for |
 |---|---|---|
-| `MUSICSTUDIO_HOME` | `~/.MusicStudio` | Root for the defaults below, the AI Search index and `backups/`. |
+| `MUSICSTUDIO_HOME` | `~/.MusicStudio` | Root for the defaults below, the related-preset search index and `backups/`. |
 | `MUSICSTUDIO_DB` | `$MUSICSTUDIO_HOME/studio.db` | Default for `--db`. |
 | `MUSICSTUDIO_OUTPUT_DIR` | `$MUSICSTUDIO_HOME/output` | Default for `--output-dir`. |
 | `MUSICSTUDIO_MODELS_DIR` | `$MUSICSTUDIO_HOME/models` | Model weights and SongBench checkpoints. Set this if you moved the models folder in Settings. |
@@ -99,7 +99,7 @@ A simple way to follow a run is to filter with `jq`:
 studio.py init
 ```
 
-Creates the database schema, seeds the model table from `catalog.json`, and applies pending migrations. Safe to run again. Prints `Database initialized at <path>`.
+Creates the database schema, seeds the model table from each engine's `plugin.json` `engine.variants`, and applies pending migrations. Safe to run again. Prints `Database initialized at <path>`.
 
 ### models
 
@@ -125,18 +125,29 @@ studio.py schema [--status] [--migrate] [--backup]
 
 | Option | Effect |
 |---|---|
-| `--status` | Shows the database path, current and target schema version (target is 10), and pending migrations. This is the default with no option. |
+| `--status` | Shows the database path, current and target schema version (target is 13), and pending migrations. This is the default with no option. |
 | `--migrate` | Applies pending migrations. A backup is taken first. |
 | `--backup` | Copies the database to `backups/studio-v<version>-<YYYYMMDD_HHMMSS>.db` next to it without migrating. |
 
 Backups live in a `backups/` folder beside the database; the five newest are kept.
+
+### rename-outputs
+
+```sh
+studio.py rename-outputs             # preview only; no database or file changes
+studio.py rename-outputs --apply      # back up, rename files, update stored paths
+```
+
+Close the app and stop the queue worker before applying. Existing recordings become `[Song Title].[Take Number].<ext>`, oldest first within each title; valid assigned takes are retained. Missing titles use `Untitled`. Collisions advance the take number without overwriting files. Companion ABC scores, raw WAVs and spectrograms follow the new stem.
+
+The JSON result reports `renamed`, `missing`, and each planned or completed move. Missing audio records remain in the database. Apply also reports the database `backup` and durable recovery `manifest` paths. Audio contents, scores and unrelated metadata are preserved. A failed apply restores files and rolls back database updates; any incomplete rollback is reported with the recovery manifest. A final journal-write failure after a successful database commit is reported as `journal_warning`, without undoing committed paths.
 
 ### generate
 
 Render one song directly, outside the queue.
 
 ```sh
-studio.py generate [--model ID] [--caption TEXT | --style TEXT] [--lyrics TEXT]
+studio.py generate [--model ID] [--title TEXT] [--caption TEXT | --style TEXT] [--lyrics TEXT]
                    [--duration SEC] [--steps N] [--guidance X | --cfg-scale X]
                    [--seed N] [--format wav|mp3|m4a|flac]
                    [--cot full|melody|off] [--abc-file PATH]
@@ -145,6 +156,7 @@ studio.py generate [--model ID] [--caption TEXT | --style TEXT] [--lyrics TEXT]
 | Option | Default | Notes |
 |---|---|---|
 | `--model` | `minimax_music3:MiniMax-Music3-mxfp8` | A model ID from `models`. Partial matches on the weights path or name also work, as does a direct path to a weights folder. |
+| `--title` | `Untitled` | Song title used for the filename and native audio title tag. |
 | `--caption` | | The prompt. MiniMax: structured prompt. YuE2: style tagline (structured prompts are reduced to a tagline automatically). |
 | `--style` | | Used only when `--caption` is empty. If both are empty the prompt is `Indie pop acoustic`. |
 | `--lyrics` | empty | Lyrics with section tags (lowercase for MiniMax, capitalized for YuE2). Empty means instrumental: `[instrumental]` for MiniMax, `[Instrumental]` for YuE2. |
@@ -160,7 +172,7 @@ studio.py generate [--model ID] [--caption TEXT | --style TEXT] [--lyrics TEXT]
 What happens:
 
 1. MiniMax prompts are checked against the 4,500-token budget and trailing lyric lines are trimmed if needed.
-2. The model renders a WAV named `song_<YYYYMMDD_HHMMSS>.wav` in the output folder (`_02`, `_03`… on collisions). YuE2 also writes `<name>.abc` when it plans a score.
+2. The model renders `[Song Title].[Take Number].wav` in the output folder. Take numbers are reserved per sanitized title before rendering, with collision checks across delivered formats and companions; failed renders can leave gaps. YuE2 also writes `<name>.abc` when it plans a score.
 3. The WAV is normalised to −14 LUFS / −1 dBTP and the original kept as `<name>_raw.wav`.
 4. The track is analysed (tempo, key, spectral and loudness metrics).
 5. For non-WAV formats it is converted and the WAV removed.
@@ -208,7 +220,25 @@ On failure it prints `{"error": "..."}` and exits 1.
 studio.py tags INPUT [--write JSON]
 ```
 
-Without `--write`, prints the file's tags as JSON plus `path` and `mtime`. With `--write`, writes the JSON metadata into the file and prints `{"status": "ok", "path": ...}`. Supported keys include `title`, `artist`, `album`, `album_artist`, `genre`, `composer`, `comment`, `lyrics`, `bpm`, `key`, `scale`, and the groups `gen`, `target`, `dsp`, `norm` and `sb` (written as `GEN_*`, `TARGET_*`, `DSP_*`, `NORM_*`, `SB_*` custom tags).
+Without `--write`, prints the file's tags as JSON plus `path` and `mtime`. With `--write`, writes the JSON metadata into the file and prints `{"status": "ok", "path": ...}`. Supported keys include `title`, `artist`, `album`, `album_artist`, `track`, `genre`, `composer`, `comment`, `lyrics`, `bpm`, `key`, `scale`, and the groups `gen`, `target`, `dsp`, `norm` and `sb` (written as `GEN_*`, `TARGET_*`, `DSP_*`, `NORM_*`, `SB_*` custom tags).
+
+### rate
+
+```sh
+studio.py rate --generation-id ID (--rating 0.0-10.0 | --clear)
+```
+
+Sets or clears a generation's user score, 0.0 to 10.0 in steps of 0.1. For an MP3, the score is first written into the file as an ID3 `POPM` frame with email `MusicStudio`, as byte `round(1 + score × 254 / 10)` (0.0 is 1, 5.4 is 138, 10.0 is 255; byte 0 means unrated, and reading gives `round((byte − 1) × 10 / 254, 1)`), then into `generations.user_rating`. Only that frame changes: other `POPM` frames, the play counter, all other tags and the audio are kept, and the file keeps its ID3v2.3 or v2.4 tag (v2.2, v1-only and untagged files get v2.3). Setting the value a file already holds writes nothing. Other formats keep the score in the database only. Prints `{"status": "ok", "rating": N or null, "file_changed": true|false}`; on failure prints `{"error": "..."}` and leaves the database unchanged, exiting 1 for a bad value or failed write and 2 for an unknown generation or missing file.
+
+`Resources/user_rating.py read|set|clear PATH [0.0-10.0]` does the file part alone.
+
+### retag
+
+```
+studio.py retag
+```
+
+Rewrites the identity, provenance and genre tags of every generation in the database from its stored record: Artist `<model name> · Seed <seed>`, Album Artist the model, Album the song title, Track the take number, Year the generation's year (`TDRC`/`©day`/`DATE`), plus `GEN_COT`, `GEN_STYLE`, `GEN_ABC_SCORE`, `GEN_BATCH_ID`, `GEN_SONGWRITER_ID` and `GEN_SONGWRITER_REVISION`. Genre comes from the job's recorded genre, else the Songwriter API at `SONGWRITER_API_URL` (default `http://127.0.0.1:8000`, token `SONGWRITER_API_TOKEN`; skipped for the rest of the run once unreachable), else the genre named in the stored prompt. Genre is written as up to three values (ID3v1 name, genre, subgenre) and the request is kept in `TARGET_GENRE`/`TARGET_SUBGENRE`. Audio and all other tags are kept. Prints `{"status", "scanned", "updated", "failed", "missing", "no_genre"}`; `no_genre` counts files still without a genre. Exits 1 if any file failed.
 
 ### spectrogram
 
@@ -310,7 +340,7 @@ Measures integrated loudness (ITU-R BS.1770) and normalises the WAV in place to 
 studio.py render --prompt-slug SLUG [--model ID]
 ```
 
-Prints a preset's prompt as the given model would receive it (default model `minimax_music3:MiniMax-Music3-mxfp8`), followed by its length in characters and words. Exits 1 if the slug isn't found.
+Prints a preset's prompt as the given model would receive it (default: the recommended variant of the lowest-order engine), followed by its length in characters and words. Exits 1 if the slug isn't found.
 
 ### estimate
 
@@ -318,12 +348,7 @@ Prints a preset's prompt as the given model would receive it (default model `min
 studio.py estimate [--model ID] [--duration SEC] [--steps N] [--cot full|melody|off]
 ```
 
-Prints the formula-based time estimate in seconds, broken down by phase. Defaults: MiniMax mxfp8, 60 s, 30 steps for MiniMax or 32 for YuE2, CoT `full`. This is the uncalibrated formula; the app additionally calibrates against your past render times.
-
-MiniMax fields: `total`, `load`, `ar`, `flow`, `vae`, `post`, `chunks`, `frames`, `steps`, `model`.
-YuE2 fields: `total`, `load`, `cot`, `semantic`, `nar`, `vae`, `post`, `steps`, `tokens`, `model` (the calibration profile used, for example `yue2:8bit`).
-
-The quantization is read from the model ID (`4bit`, `8bit`, `mxfp8`, otherwise `bf16`); unknown combinations fall back to the MiniMax mxfp8 profile.
+Prints a JSON object whose `total` field is the estimated render time in seconds: the engine's `estimate.seconds_per_audio_second` times the requested duration. An engine with `supports.duration` false uses `estimate.typical_audio_sec` (else its `max_duration_sec`) instead of the requested duration. The default model is the recommended variant of the lowest-order engine. `--steps` and `--cot` are accepted and ignored.
 
 ## Worked examples
 
@@ -376,12 +401,12 @@ Tags are carried over to each MP3.
 ### Master a track
 
 ```sh
-"$PY" "$STUDIO" master ~/.MusicStudio/output/song_20261006_101500.mp3 \
+"$PY" "$STUDIO" master ~/.MusicStudio/output/Song.1.mp3 \
   --hf-repair --eq-low 1.5 --eq-high -1 --target-lufs -14 \
   | jq -r 'select(.event == "mastered") | "\(.output)  \(.lufs) LUFS  \(.peak_db) dB peak"'
 ```
 
-This writes `song_20261006_101500_mastered.mp3` beside the original.
+This writes `Song.1_mastered.mp3` beside the original.
 
 ### Find a style with semantic search and render it
 

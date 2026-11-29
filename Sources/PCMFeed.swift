@@ -1,68 +1,60 @@
 import Foundation
 import Network
 
-/// Loopback TCP writer that carries interleaved int16 PCM from the AudioEngine tap to
-/// the `netaudio.py` feed socket. The audio render thread must never block, so writes
-/// are enqueued onto a dedicated serial queue and a bounded backlog is dropped rather
-/// than stalling the tap if the receiver (and therefore the socket drain) falls behind.
+/// Loopback processed-PCM sender. Admission is bounded before async sends are queued;
+/// completions from a retired connection cannot modify the new connection's backlog.
 public final class PCMFeed: @unchecked Sendable {
     private let queue = DispatchQueue(label: "ai.opencode.musicstudio.pcmfeed")
+    private let lock = NSLock()
     private var connection: NWConnection?
+    private var generation: UInt64 = 0
     private var connected = false
-
-    /// Bound on bytes queued but not yet handed to the socket. ~1s of 48k stereo int16
-    /// (~192 KB). Beyond this we drop the oldest audio to protect the render thread.
-    private let maxBacklog = 192_000
     private var backlog = 0
+    private let maxBacklog = 192_000
 
     public init() {}
 
-    /// Open a connection to the sidecar's feed port on loopback.
     public func connect(port: Int) {
-        queue.async { [weak self] in
+        guard let value = UInt16(exactly: port), let port = NWEndpoint.Port(rawValue: value) else { return }
+        stop()
+        lock.lock()
+        let gen = generation
+        let conn = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        connection = conn
+        lock.unlock()
+        conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            self.connection?.cancel()
-            self.connected = false
-            self.backlog = 0
-            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return }
-            let conn = NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp)
-            conn.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                self.queue.async {
-                    switch state {
-                    case .ready: self.connected = true
-                    case .failed, .cancelled: self.connected = false
-                    default: break
-                    }
-                }
-            }
-            self.connection = conn
-            conn.start(queue: self.queue)
+            self.lock.lock(); defer { self.lock.unlock() }
+            guard self.generation == gen else { return }
+            if case .ready = state { self.connected = true }
+            if case .failed = state { self.connected = false }
+            if case .cancelled = state { self.connected = false }
         }
+        conn.start(queue: queue)
     }
 
-    /// Enqueue PCM for sending. Safe to call from the audio tap thread.
     public func write(_ data: Data) {
-        queue.async { [weak self] in
-            guard let self, self.connected, let conn = self.connection else { return }
-            if self.backlog >= self.maxBacklog {
-                // Receiver can't keep up; drop this frame rather than block upstream.
-                return
-            }
-            self.backlog += data.count
-            conn.send(content: data, completion: .contentProcessed { [weak self] _ in
-                self?.queue.async { self?.backlog -= data.count }
-            })
+        lock.lock()
+        guard connected, let conn = connection, backlog + data.count <= maxBacklog else {
+            lock.unlock()
+            return
         }
+        let gen = generation
+        backlog += data.count
+        lock.unlock()
+        conn.send(content: data, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock(); defer { self.lock.unlock() }
+            if self.generation == gen { self.backlog -= data.count }
+        })
     }
 
     public func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.connection?.cancel()
-            self.connection = nil
-            self.connected = false
-            self.backlog = 0
-        }
+        lock.lock()
+        generation &+= 1
+        let old = connection
+        connection = nil; connected = false; backlog = 0
+        lock.unlock()
+        old?.cancel()
     }
 }

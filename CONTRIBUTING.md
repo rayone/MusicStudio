@@ -15,7 +15,7 @@ Open an [issue](https://github.com/rayone/MusicStudio/issues/new/choose) and inc
 ```bash
 xcode-select --install
 git clone https://github.com/rayone/MusicStudio.git && cd MusicStudio
-./build.command && open MusicStudio.app
+./build.command   # builds and installs into /Applications, then: open /Applications/MusicStudio.app
 ```
 
 The app needs a completed first-run setup (`~/.MusicStudio/venv`) to render. See [docs/BUILDING.md](docs/BUILDING.md) for the full workflow and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit.

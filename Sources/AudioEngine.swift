@@ -23,6 +23,12 @@ public final class AudioEngine {
     private var startSampleTime: AVAudioFramePosition = 0
     public private(set) var isPlaying = false
     public private(set) var durationSeconds: Double = 0
+    /// Position reported while not playing (player.playerTime is nil when paused/stopped).
+    private var pausedTime: Double = 0
+    /// Invalidates completion callbacks of superseded schedules (player.stop() fires them).
+    private var generation: UInt64 = 0
+    /// Fired on the main actor when the current file plays to its end.
+    public var onFinished: (() -> Void)?
 
     // MARK: - Network audio tap (processed-PCM sink)
     //
@@ -33,18 +39,10 @@ public final class AudioEngine {
     // (mainMixer.outputVolume = 0), so switching Mac<->receiver mid-track preserves
     // position and plugin state.
 
-    /// Called with interleaved little-endian int16 PCM for each tap buffer while a
-    /// network output is active. Set by the view model to forward audio to the sidecar.
-    private var tapHandler: ((Data) -> Void)?
-    /// Converts the mixer's native float format to the int16 interleaved format the
-    /// sidecar/receivers expect. Rebuilt whenever the tap format changes.
-    private var tapConverter: AVAudioConverter?
-    private var tapOutputFormat: AVAudioFormat?
+    /// Owns everything the render-thread tap touches. The tap block captures it directly,
+    /// never `self`, so no main-actor state is read from the audio thread.
+    private var tapForwarder: TapForwarder?
     private var tapInstalled = false
-    /// Preallocated int16 scratch so the audio callback copies into fixed memory
-    /// rather than allocating per buffer. Sized for the largest expected tap buffer.
-    private var tapScratch: UnsafeMutablePointer<Int16>?
-    private var tapScratchCapacity = 0
     /// Whether the local speaker branch is muted (network-only output).
     public private(set) var localMuted = false
     /// The user's local output volume before muting, restored on switch-back.
@@ -74,24 +72,16 @@ public final class AudioEngine {
     /// int16 interleaved. Idempotent. Encoding and network I/O happen in `handler`
     /// (off this render callback).
     public func startNetworkTap(_ handler: @escaping (Data) -> Void) {
-        self.tapHandler = handler
-        guard !tapInstalled else { return }
+        if tapInstalled {
+            tapMixer.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         if !engine.isRunning { try? engine.start() }
         let inFormat = tapMixer.outputFormat(forBus: 0)
-        guard inFormat.sampleRate > 0,
-              let outFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
-                                            sampleRate: inFormat.sampleRate,
-                                            channels: 2,
-                                            interleaved: true) else { return }
-        self.tapOutputFormat = outFormat
-        self.tapConverter = AVAudioConverter(from: inFormat, to: outFormat)
-        // Preallocate scratch for up to 8192 frames stereo int16.
-        let cap = 8192 * 2
-        tapScratch?.deallocate()
-        tapScratch = UnsafeMutablePointer<Int16>.allocate(capacity: cap)
-        tapScratchCapacity = cap
-        tapMixer.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { [weak self] buffer, _ in
-            self?.forwardTapBuffer(buffer)
+        guard let fwd = TapForwarder(inFormat: inFormat, maxFrames: 8192, handler: handler) else { return }
+        tapForwarder = fwd
+        tapMixer.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { buffer, _ in
+            fwd.forward(buffer)
         }
         tapInstalled = true
     }
@@ -102,47 +92,8 @@ public final class AudioEngine {
             tapMixer.removeTap(onBus: 0)
             tapInstalled = false
         }
-        tapHandler = nil
-        tapConverter = nil
-        tapOutputFormat = nil
-        tapScratch?.deallocate()
-        tapScratch = nil
-        tapScratchCapacity = 0
+        tapForwarder = nil
         setLocalMuted(false)
-    }
-
-    private func forwardTapBuffer(_ input: AVAudioPCMBuffer) {
-        guard let handler = tapHandler,
-              let converter = tapConverter,
-              let outFormat = tapOutputFormat else { return }
-        let ratio = outFormat.sampleRate / input.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(input.frameLength) * ratio) + 16
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: outFormat,
-                                               frameCapacity: capacity) else { return }
-        var error: NSError?
-        let box = UncheckedSendableBox(input)
-        var fed = false
-        let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
-            if fed { outStatus.pointee = .noDataNow; return nil }
-            fed = true
-            outStatus.pointee = .haveData
-            return box.value
-        }
-        guard status != .error, outBuffer.frameLength > 0,
-              let channelData = outBuffer.int16ChannelData else { return }
-        let sampleCount = Int(outBuffer.frameLength) * Int(outFormat.channelCount)
-        // Copy into preallocated scratch (no per-callback heap alloc), then wrap for the
-        // handler. The handler enqueues onto its own queue and returns immediately, so
-        // encoding and socket I/O never run on this render thread.
-        let byteCount = sampleCount * MemoryLayout<Int16>.size
-        if let scratch = tapScratch, sampleCount <= tapScratchCapacity {
-            scratch.update(from: channelData[0], count: sampleCount)
-            let data = Data(bytes: scratch, count: byteCount)
-            handler(data)
-        } else {
-            let data = Data(bytes: channelData[0], count: byteCount)
-            handler(data)
-        }
     }
 
     /// Fixed format of tapMixer's output (= the network stream format). Connected once
@@ -160,6 +111,25 @@ public final class AudioEngine {
                                 channels: 2)!
         streamFormat = fmt
         engine.connect(tapMixer, to: engine.mainMixerNode, format: fmt)
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleConfigurationChange() }
+        }
+    }
+
+    private var configObserver: NSObjectProtocol?
+
+    /// Output device or format changed: the engine has stopped. Restart it and resume
+    /// from the same position instead of going silent.
+    private func handleConfigurationChange() {
+        guard file != nil else { return }
+        let wasPlaying = isPlaying
+        let t = currentTime
+        rebuildGraph()
+        try? engine.start()
+        scheduleAndPlay(from: t)
+        if !wasPlaying { player.pause(); isPlaying = false; pausedTime = t }
     }
 
     // MARK: - Graph
@@ -202,18 +172,37 @@ public final class AudioEngine {
         let sr = f.processingFormat.sampleRate
         let startFrame = AVAudioFramePosition(max(0, offset) * sr)
         let remaining = f.length - startFrame
-        guard remaining > 0 else { return }
+        generation &+= 1
+        let gen = generation
         player.stop()
+        guard remaining > 0 else {
+            isPlaying = false
+            pausedTime = durationSeconds
+            return
+        }
         player.scheduleSegment(f, startingFrame: startFrame,
-                               frameCount: AVAudioFrameCount(remaining), at: nil)
+                               frameCount: AVAudioFrameCount(remaining), at: nil,
+                               completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor in self?.playbackCompleted(gen) }
+        }
         startSampleTime = startFrame
+        pausedTime = Double(startFrame) / sr
         player.play()
         isPlaying = true
     }
 
+    private func playbackCompleted(_ gen: UInt64) {
+        guard gen == generation, isPlaying else { return }
+        isPlaying = false
+        pausedTime = durationSeconds
+        onFinished?()
+    }
+
     public func pause() {
+        let t = currentTime
         player.pause()
         isPlaying = false
+        pausedTime = t
     }
 
     public func resume() {
@@ -224,17 +213,21 @@ public final class AudioEngine {
     }
 
     public func stop() {
+        generation &+= 1
         player.stop()
         isPlaying = false
         file = nil
         durationSeconds = 0
+        pausedTime = 0
     }
 
-    /// Current playback position in seconds (0 when stopped).
+    /// Current playback position in seconds. Holds the last position while paused or
+    /// finished; 0 when no file is loaded.
     public var currentTime: Double {
+        guard isPlaying else { return pausedTime }
         guard let nodeTime = player.lastRenderTime,
               let playerTime = player.playerTime(forNodeTime: nodeTime),
-              let f = file else { return 0 }
+              let f = file else { return pausedTime }
         let base = Double(startSampleTime) / f.processingFormat.sampleRate
         let elapsed = Double(playerTime.sampleTime) / playerTime.sampleRate
         return min(base + max(0, elapsed), durationSeconds)
@@ -242,8 +235,9 @@ public final class AudioEngine {
 
     public func seek(to seconds: Double) {
         let wasPlaying = isPlaying
-        scheduleAndPlay(from: seconds)
-        if !wasPlaying { player.pause(); isPlaying = false }
+        let target = min(max(0, seconds), durationSeconds)
+        scheduleAndPlay(from: target)
+        if !wasPlaying && isPlaying { player.pause(); isPlaying = false; pausedTime = target }
     }
 
     // MARK: - Live AU effect
@@ -462,12 +456,4 @@ public final class AudioEngine {
             }
         }
     }
-}
-
-/// Transfers a non-Sendable value through a @Sendable boundary where the programmer
-/// has verified the access is actually single-threaded (here: the AVAudioConverter
-/// input block runs synchronously on the calling thread).
-private struct UncheckedSendableBox<T>: @unchecked Sendable {
-    let value: T
-    init(_ value: T) { self.value = value }
 }

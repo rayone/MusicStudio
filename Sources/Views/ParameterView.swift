@@ -37,118 +37,74 @@ public struct ParameterView: View {
                     .cornerRadius(4)
             }
 
-            // Line 1: Duration & Steps
+            // Line 1: Duration (engines that take a length) and Steps. Steps is one slider whose
+            // stops are the engine's presets (Draft, Default, Quality); an engine without presets
+            // gets a plain steps slider.
             HStack(alignment: .top, spacing: 16) {
-                // Duration
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Duration")
-                            .font(Theme.small)
-                            .foregroundColor(Theme.fgDark)
-                        Spacer()
-                        Text("\(Int(vm.duration))s")
-                            .font(Theme.monoBody)
-                            .foregroundColor(Theme.cyan)
-                    }
-                    Slider(value: $vm.duration, in: 10...360, step: 5)
-                        .tint(Theme.cyan)
-
-                    HStack(spacing: 6) {
-                        ForEach([30, 60, 90, 120, 180, 240], id: \.self) { sec in
-                            Button("\(sec)s") {
-                                vm.duration = Double(sec)
-                            }
-                            .buttonStyle(.plain)
-                            .font(Theme.small)
-                            .foregroundColor(Int(vm.duration) == sec ? Theme.blue : Theme.comment)
+                if vm.engineSupportsDuration {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Duration")
+                                .font(Theme.small)
+                                .foregroundColor(Theme.fgDark)
+                            Spacer()
+                            Text("\(Int(vm.duration))s")
+                                .font(Theme.monoBody)
+                                .foregroundColor(Theme.cyan)
                         }
+                        Slider(value: $vm.duration, in: vm.engineSpec?.durationRange ?? 10...360, step: 5)
+                            .tint(Theme.cyan)
                     }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
 
-                // Steps (Flow vs NAR)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(vm.selectedModelFamily == .minimax_music3 ? "Steps (DiT Flow)" : "Steps (NAR Midpoint)")
-                            .font(Theme.small)
-                            .foregroundColor(Theme.fgDark)
-                        Spacer()
-                        Text("\(vm.steps)")
-                            .font(Theme.monoBody)
-                            .foregroundColor(Theme.purple)
-                    }
-
-                    if vm.selectedModelFamily == .minimax_music3 {
-                        Slider(value: Binding(
-                            get: { Double(vm.steps) },
-                            set: { vm.steps = Int($0) }
-                        ), in: 1...30, step: 1)
-                        .tint(Theme.purple)
-
+                if let spec = vm.engineSpec, spec.control("steps") != nil {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            ForEach([10, 20, 25, 30], id: \.self) { st in
-                                Button("\(st)") { vm.steps = st }
-                                    .buttonStyle(.plain)
+                            Text("Steps")
+                                .font(Theme.small)
+                                .foregroundColor(Theme.fgDark)
+                            Spacer()
+                            if let name = vm.activePreset {
+                                Text(name.capitalized)
                                     .font(Theme.small)
-                                    .foregroundColor(vm.steps == st ? Theme.purple : Theme.comment)
+                                    .foregroundColor(Theme.comment)
                             }
+                            Text("\(vm.steps)")
+                                .font(Theme.monoBody)
+                                .foregroundColor(Theme.purple)
                         }
-                    } else {
-                        Slider(value: Binding(
-                            get: { Double(vm.steps) },
-                            set: { vm.steps = Int($0) }
-                        ), in: 8...64, step: 4)
-                        .tint(Theme.purple)
-
-                        HStack(spacing: 6) {
-                            ForEach([16, 24, 32, 48, 64], id: \.self) { st in
-                                Button("\(st)") { vm.steps = st }
-                                    .buttonStyle(.plain)
-                                    .font(Theme.small)
-                                    .foregroundColor(vm.steps == st ? Theme.purple : Theme.comment)
-                            }
-                        }
+                        stepsSlider(spec)
                     }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
             }
 
-            // Line 2: Guidance & Planning Mode (YuE2) or Seed
             // Line 2: Guidance & Run Controls (Seed / Format / Batch)
             HStack(alignment: .top, spacing: 16) {
-                // Guidance / CFG Scale (+ CoT Mode for YuE2)
+                // Guidance and planning, shown only for engines that list them
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(vm.selectedModelFamily == .minimax_music3 ? "Guidance (DiT CFG)" : "CFG Scale")
-                            .font(Theme.small)
-                            .foregroundColor(Theme.fgDark)
-                        Spacer()
-                        Text(String(format: "%.2f", vm.guidance))
-                            .font(Theme.monoBody)
-                            .foregroundColor(Theme.yellow)
-                    }
-                    Slider(value: $vm.guidance, in: 1.0...3.0, step: 0.05)
-                        .tint(Theme.yellow)
-
-                    HStack(spacing: 6) {
-                        let presets = vm.selectedModelFamily == .minimax_music3 ? [1.2, 1.5, 1.7, 2.0, 2.5] : [1.0, 1.05, 1.2, 1.5, 2.0]
-                        ForEach(presets, id: \.self) { g in
-                            Button(String(format: "%.1f", g)) {
-                                vm.guidance = g
-                            }
-                            .buttonStyle(.plain)
-                            .font(Theme.small)
-                            .foregroundColor(abs(vm.guidance - g) < 0.02 ? Theme.yellow : Theme.comment)
-                        }
-                    }
-
-                    if vm.selectedModelFamily == .yue2 {
+                    if let control = vm.engineSpec?.control("guidance"), let lo = control.min, let hi = control.max {
                         HStack {
-                            Text("CoT Mode:")
+                            Text(control.label)
+                                .font(Theme.small)
+                                .foregroundColor(Theme.fgDark)
+                            Spacer()
+                            Text(String(format: "%.2f", vm.guidance))
+                                .font(Theme.monoBody)
+                                .foregroundColor(Theme.yellow)
+                        }
+                        Slider(value: $vm.guidance, in: lo...hi, step: control.step ?? 0.05)
+                            .tint(Theme.yellow)
+                    }
+
+                    if let control = vm.engineSpec?.control("cot"), let values = control.values {
+                        HStack {
+                            Text("\(control.label):")
                                 .font(Theme.small)
                                 .foregroundColor(Theme.fgDark)
                             Picker("", selection: $vm.cotMode) {
-                                ForEach(CoTMode.allCases) { mode in
+                                ForEach(CoTMode.allCases.filter { values.contains($0.rawValue) }) { mode in
                                     Text(mode.displayName).tag(mode)
                                 }
                             }
@@ -156,6 +112,11 @@ public struct ParameterView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .padding(.top, 2)
+                    }
+
+                    // The engine's own controls with no dedicated field, drawn from its manifest.
+                    ForEach(vm.engineSpec?.extraControls ?? [], id: \.name) { control in
+                        extraControlRow(control)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -287,5 +248,83 @@ public struct ParameterView: View {
         .background(Theme.bgFloat)
         .cornerRadius(8)
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
+    }
+}
+
+extension ParameterView {
+    /// Steps in increments of 2, with the engine's presets marked on the track as Draft,
+    /// Default and Quality at their step counts. Clicking a label applies that preset.
+    @ViewBuilder
+    private func stepsSlider(_ spec: EngineSpec) -> some View {
+        if let control = spec.control("steps"), let rawLo = control.min, let rawHi = control.max {
+            let lo = rawLo + rawLo.truncatingRemainder(dividingBy: 2)
+            let hi = rawHi - rawHi.truncatingRemainder(dividingBy: 2)
+            let marks: [(name: String, steps: Double)] = spec.presetNames.compactMap { name in
+                guard let steps = spec.settings(forPreset: name)["steps"]?.number else { return nil }
+                return (name, steps)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Slider(value: Binding(
+                    get: { Double(vm.steps) },
+                    set: { vm.steps = Int(($0 / 2).rounded()) * 2 }
+                ), in: lo...hi, step: 2)
+                .tint(Theme.purple)
+                if marks.count > 1, hi > lo {
+                    GeometryReader { geo in
+                        ForEach(marks, id: \.name) { mark in
+                            Button(mark.name.capitalized) { vm.applyPreset(mark.name) }
+                                .buttonStyle(.plain)
+                                .font(Theme.small)
+                                .foregroundColor(Double(vm.steps) == mark.steps ? Theme.purple : Theme.comment)
+                                .position(x: min(max(geo.size.width * (mark.steps - lo) / (hi - lo), 24),
+                                                 geo.size.width - 24), y: 7)
+                        }
+                    }
+                    .frame(height: 14)
+                }
+            }
+        }
+    }
+
+    private func extraValue(_ control: EngineSpec.Control) -> Binding<EngineValue> {
+        Binding(
+            get: { vm.extraOptions[control.name] ?? control.default ?? .number(control.min ?? 0) },
+            set: { vm.extraOptions[control.name] = $0 })
+    }
+
+    /// A manifest `choice` control as a menu, a `number` control as a slider.
+    @ViewBuilder
+    private func extraControlRow(_ control: EngineSpec.Control) -> some View {
+        let value = extraValue(control)
+        if control.type == "choice", let values = control.values {
+            HStack {
+                Text("\(control.label):")
+                    .font(Theme.small)
+                    .foregroundColor(Theme.fgDark)
+                Picker("", selection: Binding(
+                    get: { value.wrappedValue.text ?? values.first ?? "" },
+                    set: { value.wrappedValue = .text($0) })) {
+                    ForEach(values, id: \.self) { Text($0).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity)
+            }
+            .padding(.top, 2)
+        } else if let lo = control.min, let hi = control.max, lo < hi {
+            let number = Binding(
+                get: { value.wrappedValue.number ?? lo },
+                set: { value.wrappedValue = .number($0) })
+            HStack {
+                Text(control.label)
+                    .font(Theme.small)
+                    .foregroundColor(Theme.fgDark)
+                Spacer()
+                Text(String(format: "%g", number.wrappedValue))
+                    .font(Theme.monoBody)
+                    .foregroundColor(Theme.cyan)
+            }
+            Slider(value: number, in: lo...hi, step: control.step ?? (hi - lo) / 100)
+                .tint(Theme.cyan)
+        }
     }
 }

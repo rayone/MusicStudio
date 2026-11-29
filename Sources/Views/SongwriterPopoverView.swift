@@ -3,86 +3,227 @@ import SwiftUI
 public struct SongwriterPopoverView: View {
     @ObservedObject var vm: StudioViewModel
     @State private var query = ""
+    @State private var statusFilter: StatusFilter = .toGenerate
     @State private var sortColumn: SortColumn = .timestamp
     @State private var sortAscending = false
     @State private var hoveredRowId: String?
+    @State private var list = ListModel()
+    @State private var pendingQueue: PendingQueue?
 
     private enum SortColumn {
-        case timestamp, title, genre, bpm, key, meter, type, duration, abc
+        case timestamp, title, status, genre, bpm, key, meter, type, duration, abc
     }
 
-    /// Every song the API returned, one row each (the current take of each song). Takes of
-    /// one song share a server-assigned `take_group`; standalone songs are a group of one.
-    /// Rows are labelled "<title> (Take N of M)" when M > 1.
-    private var takes: [SongwriterSongSummary] {
-        let filtered = query.isEmpty ? vm.songwriterSongs : vm.songwriterSongs.filter {
-            $0.title.localizedCaseInsensitiveContains(query) ||
-                $0.summary.localizedCaseInsensitiveContains(query) ||
-                $0.genre.localizedCaseInsensitiveContains(query) ||
-                $0.subgenre.localizedCaseInsensitiveContains(query) ||
-                ($0.key ?? "").localizedCaseInsensitiveContains(query) ||
-                String($0.bpm ?? 0).contains(query) ||
-                "take \($0.revision)".localizedCaseInsensitiveContains(query)
+    /// Status filter. By default the list shows takes not yet rendered at their current
+    /// revision: new takes plus takes edited in Songwriter since their last render.
+    private enum StatusFilter: CaseIterable {
+        case toGenerate, queued, generated, all
+
+        var label: String {
+            switch self {
+            case .toGenerate: "Not generated"
+            case .queued: "Queued"
+            case .generated: "Generated"
+            case .all: "All"
+            }
         }
-        return filtered.sorted { lhs, rhs in
-            let comparison: ComparisonResult
-            switch sortColumn {
-            case .timestamp:
-                comparison = timestampValue(lhs).compare(timestampValue(rhs))
-            case .title:
-                let byTitle = lhs.title.localizedStandardCompare(rhs.title)
-                comparison = byTitle == .orderedSame
-                    ? (lhs.revision == rhs.revision ? .orderedSame : (lhs.revision < rhs.revision ? .orderedAscending : .orderedDescending))
-                    : byTitle
-            case .genre:
-                comparison = lhs.genre.localizedStandardCompare(rhs.genre)
-            case .bpm:
-                let left = lhs.bpm ?? 0, right = rhs.bpm ?? 0
-                comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
-            case .key:
-                comparison = (lhs.key ?? "").localizedStandardCompare(rhs.key ?? "")
-            case .meter:
-                comparison = (lhs.time_signature ?? "").localizedStandardCompare(rhs.time_signature ?? "")
-            case .type:
-                comparison = typeLabel(lhs).localizedStandardCompare(typeLabel(rhs))
-            case .duration:
-                let left = lhs.duration_hint_sec ?? 0, right = rhs.duration_hint_sec ?? 0
-                comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
-            case .abc:
-                let left = lhs.has_abc == true ? 1 : 0, right = rhs.has_abc == true ? 1 : 0
-                comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
+
+        func matches(_ status: SongwriterTakeStatus) -> Bool {
+            switch self {
+            case .toGenerate: status == .notGenerated || status == .changed
+            case .queued: status == .queued
+            case .generated: status == .generated
+            case .all: true
             }
-            if comparison == .orderedSame {
-                return lhs.uniqueId < rhs.uniqueId
-            }
-            return sortAscending ? comparison == .orderedAscending : comparison == .orderedDescending
         }
     }
-    /// All takes that share a song's server-assigned `take_group`, sorted newest first.
-    private func groupTakes(_ s: SongwriterSongSummary) -> [SongwriterSongSummary] {
-        guard s.takeCount > 1 else { return [s] }
-        return vm.songwriterSongs
-            .filter { $0.takeGroup == s.takeGroup }
-            .sorted { $0.takeNumber > $1.takeNumber }
+
+    /// One display unit: a multi-take song's visible takes, shown as a group with a
+    /// single "Queue all" button, or one standalone take.
+    private struct TakeGroup: Identifiable {
+        let id: String
+        let takes: [SongwriterSongSummary]
+        var isMultiTake: Bool { takes[0].takeCount > 1 }
     }
 
-    /// Queue every listed song in one action (each row, whatever its group).
-    private func queueAllListed() {
-        let items = takes.map { (id: $0.id, revision: $0.revision, title: $0.title) }
-        vm.queueSongs(items, label: "all \(items.count) listed")
+    /// The filtered, sorted, grouped list. Rebuilt only when its inputs change, never on
+    /// a redraw, so hovering or scrolling thousands of takes stays cheap. Statuses and
+    /// parsed dates are recomputed only when the songs or local library change.
+    private struct ListModel {
+        var version = -1
+        var statuses: [String: SongwriterTakeStatus] = [:]
+        var dates: [String: Date] = [:]
+        /// Raw server timestamp -> parsed date, reused across status refreshes.
+        var parsedDates: [String: Date] = [:]
+        var visible: [SongwriterSongSummary] = []
+        var groups: [TakeGroup] = []
+        var counts: [StatusFilter: Int] = [:]
+        /// Visible takes that are not already queued: what the header "Queue all" adds.
+        var queueableCount = 0
     }
 
-    /// Queue every take of the given row's song (its whole take_group).
-    private func queueAllTakes(of s: SongwriterSongSummary) {
-        let group = groupTakes(s)
-        let items = group.map { (id: $0.id, revision: $0.revision, title: $0.title) }
-        vm.queueSongs(items, label: "\(items.count) takes of \(s.title)")
+    /// Sort input with every key precomputed, so comparisons never rebuild ids or look up dates.
+    private struct Entry {
+        let song: SongwriterSongSummary
+        let uid: String
+        let date: Date
+        let status: SongwriterTakeStatus
+    }
+
+    private struct ListKey: Equatable {
+        let version: Int
+        let query: String
+        let filter: StatusFilter
+        let sortColumn: SortColumn
+        let sortAscending: Bool
+    }
+
+    private var listKey: ListKey {
+        ListKey(version: vm.songwriterListVersion, query: query, filter: statusFilter,
+                sortColumn: sortColumn, sortAscending: sortAscending)
+    }
+
+    /// A new result set starts at the top. Status refreshes keep the scroll position.
+    private var scrollIdentity: String { "\(statusFilter)|\(sortColumn)|\(sortAscending)|\(query)" }
+
+    private struct PendingQueue: Identifiable {
+        let id = UUID()
+        let takes: [SongwriterSongSummary]
+        let label: String
+    }
+
+    /// Batches larger than this ask for confirmation before queueing.
+    private static let confirmThreshold = 25
+
+    /// The takes a queue button adds: exactly the ones given, minus takes already queued.
+    private func queueable(_ takes: [SongwriterSongSummary]) -> [SongwriterSongSummary] {
+        takes.filter { list.statuses[$0.uniqueId] != .queued }
+    }
+
+    private func queue(_ takes: [SongwriterSongSummary], label: String, confirmed: Bool = false) {
+        let items = queueable(takes)
+        guard !items.isEmpty else { return }
+        if items.count > Self.confirmThreshold && !confirmed {
+            pendingQueue = PendingQueue(takes: items, label: label)
+            return
+        }
+        vm.queueSongs(items.map { (id: $0.id, revision: $0.revision, title: $0.title) }, label: label)
+    }
+
+    /// Rebuilds the cached list from the current songs, local library state, search,
+    /// filter and sort. Called only when one of those inputs changes.
+    private func rebuildList() {
+        var model = list
+        let songs = vm.songwriterSongs
+        if model.version != vm.songwriterListVersion {
+            let state = vm.songwriterLocalState
+            var statuses = [String: SongwriterTakeStatus](minimumCapacity: songs.count)
+            var dates = [String: Date](minimumCapacity: songs.count)
+            var parsed = [String: Date](minimumCapacity: songs.count)
+            for song in songs {
+                let uid = song.uniqueId
+                guard statuses[uid] == nil else { continue }
+                statuses[uid] = state.status(of: song.id, revision: song.revision)
+                let raw = song.created_at ?? song.updated_at
+                let date = parsed[raw] ?? model.parsedDates[raw] ?? Self.parseDate(raw) ?? .distantPast
+                parsed[raw] = date
+                dates[uid] = date
+            }
+            model.version = vm.songwriterListVersion
+            model.statuses = statuses
+            model.dates = dates
+            model.parsedDates = parsed
+        }
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        var counts: [StatusFilter: Int] = [:]
+        var entries: [Entry] = []
+        entries.reserveCapacity(songs.count)
+        var seen = Set<String>(minimumCapacity: songs.count)
+        for song in songs {
+            let uid = song.uniqueId
+            guard seen.insert(uid).inserted, needle.isEmpty || matches(song, needle) else { continue }
+            let status = model.statuses[uid] ?? .notGenerated
+            for filter in StatusFilter.allCases where filter.matches(status) {
+                counts[filter, default: 0] += 1
+            }
+            if statusFilter.matches(status) {
+                entries.append(Entry(song: song, uid: uid, date: model.dates[uid] ?? .distantPast, status: status))
+            }
+        }
+        entries.sort(by: ordered)
+        // Multi-take songs become one group at the position of their first visible take.
+        var order: [String] = []
+        var buckets: [String: [SongwriterSongSummary]] = [:]
+        for entry in entries {
+            let take = entry.song
+            let key = take.takeCount > 1 ? "group:\(take.takeGroup)" : "take:\(entry.uid)"
+            if buckets[key] == nil { order.append(key) }
+            buckets[key, default: []].append(take)
+        }
+        model.visible = entries.map(\.song)
+        model.groups = order.map { TakeGroup(id: $0, takes: buckets[$0]!) }
+        model.counts = counts
+        model.queueableCount = entries.reduce(0) { $0 + ($1.status == .queued ? 0 : 1) }
+        list = model
+    }
+
+    private func matches(_ song: SongwriterSongSummary, _ needle: String) -> Bool {
+        song.title.localizedCaseInsensitiveContains(needle) ||
+            song.summary.localizedCaseInsensitiveContains(needle) ||
+            song.genre.localizedCaseInsensitiveContains(needle) ||
+            song.subgenre.localizedCaseInsensitiveContains(needle) ||
+            (song.key ?? "").localizedCaseInsensitiveContains(needle) ||
+            String(song.bpm ?? 0).contains(needle) ||
+            "take \(song.takeNumber)".localizedCaseInsensitiveContains(needle)
+    }
+
+    private static func statusRank(_ status: SongwriterTakeStatus) -> Int {
+        switch status {
+        case .notGenerated: 0
+        case .changed: 1
+        case .queued: 2
+        case .generated: 3
+        }
+    }
+
+    private func ordered(_ lhs: Entry, _ rhs: Entry) -> Bool {
+        func compare<T: Comparable>(_ left: T, _ right: T) -> ComparisonResult {
+            left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
+        }
+        let a = lhs.song, b = rhs.song
+        let comparison: ComparisonResult
+        switch sortColumn {
+        case .timestamp:
+            comparison = compare(lhs.date, rhs.date)
+        case .title:
+            let byTitle = a.title.localizedStandardCompare(b.title)
+            comparison = byTitle == .orderedSame ? compare(a.takeNumber, b.takeNumber) : byTitle
+        case .status:
+            comparison = compare(Self.statusRank(lhs.status), Self.statusRank(rhs.status))
+        case .genre:
+            comparison = a.genre.localizedStandardCompare(b.genre)
+        case .bpm:
+            comparison = compare(a.bpm ?? 0, b.bpm ?? 0)
+        case .key:
+            comparison = (a.key ?? "").localizedStandardCompare(b.key ?? "")
+        case .meter:
+            comparison = (a.time_signature ?? "").localizedStandardCompare(b.time_signature ?? "")
+        case .type:
+            comparison = compare(a.instrumental ? 1 : 0, b.instrumental ? 1 : 0)
+        case .duration:
+            comparison = compare(a.duration_hint_sec ?? 0, b.duration_hint_sec ?? 0)
+        case .abc:
+            comparison = compare(a.has_abc == true ? 1 : 0, b.has_abc == true ? 1 : 0)
+        }
+        if comparison == .orderedSame { return lhs.uid < rhs.uid }
+        return sortAscending ? comparison == .orderedAscending : comparison == .orderedDescending
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             searchField
+            filterBar
             content
             footer
         }
@@ -90,9 +231,24 @@ public struct SongwriterPopoverView: View {
         .frame(width: 1060, height: 600, alignment: .topLeading)
         .background(Theme.bgFloat)
         .onAppear {
+            rebuildList()
             if vm.isSongwriterEnabled {
                 vm.loadSongwriterSongs(allRevisions: true)
             }
+        }
+        .onChange(of: listKey) { _, _ in rebuildList() }
+        .confirmationDialog(
+            "Queue \(pendingQueue?.takes.count ?? 0) takes?",
+            isPresented: Binding(get: { pendingQueue != nil }, set: { if !$0 { pendingQueue = nil } }),
+            presenting: pendingQueue
+        ) { pending in
+            Button("Queue \(pending.takes.count) takes") {
+                queue(pending.takes, label: pending.label, confirmed: true)
+                pendingQueue = nil
+            }
+            Button("Cancel", role: .cancel) { pendingQueue = nil }
+        } message: { pending in
+            Text("This adds \(pending.takes.count) renders to the queue, using the current model and settings.")
         }
     }
 
@@ -109,11 +265,12 @@ public struct SongwriterPopoverView: View {
 
             Spacer()
 
-            if !takes.isEmpty {
-                Button(action: { queueAllListed() }) {
+            let shown = list.queueableCount
+            if shown > 0 {
+                Button(action: { queue(list.visible, label: "\(shown) shown") }) {
                     HStack(spacing: 4) {
                         Image(systemName: "text.badge.plus").font(.system(size: 11))
-                        Text("Queue all \(takes.count)").font(.system(size: 11, weight: .semibold))
+                        Text("Queue all \(shown)").font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundColor(Theme.green)
                     .padding(.horizontal, 9).padding(.vertical, 4)
@@ -121,7 +278,7 @@ public struct SongwriterPopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Queue every song currently listed (\(takes.count))")
+                .help("Queue the \(shown) takes shown. Search and the status filter decide which; takes already queued are skipped.")
             }
 
             Button(action: { vm.loadSongwriterSongs(allRevisions: true) }) {
@@ -188,6 +345,54 @@ public struct SongwriterPopoverView: View {
         .disabled(vm.isLoadingSongwriter && vm.songwriterSongs.isEmpty)
     }
 
+    /// Status filter chips with counts for the current search.
+    private var filterBar: some View {
+        HStack(spacing: 6) {
+            ForEach(StatusFilter.allCases, id: \.self) { filter in
+                let selected = statusFilter == filter
+                Button(action: { statusFilter = filter }) {
+                    HStack(spacing: 4) {
+                        Text(filter.label)
+                        Text("\(list.counts[filter] ?? 0)")
+                            .monospacedDigit()
+                            .foregroundColor(selected ? Theme.fg : Theme.comment)
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(selected ? Theme.purple : Theme.fgDark)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(selected ? Theme.purple.opacity(0.18) : Theme.bgDark)
+                    .cornerRadius(5)
+                    .overlay(RoundedRectangle(cornerRadius: 5)
+                        .stroke(selected ? Theme.purple.opacity(0.5) : Theme.border, lineWidth: 1))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+    }
+
+    private func filteredEmptyState() -> some View {
+        let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        let matching = list.counts[.all] ?? 0
+        guard matching > 0 else {
+            return stateView(icon: "magnifyingglass", title: "No matching takes",
+                             message: "Try a different title, summary, genre, key, or take.",
+                             color: Theme.comment)
+        }
+        let title: String
+        switch statusFilter {
+        case .toGenerate: title = "Everything is generated"
+        case .queued: title = "Nothing queued"
+        case .generated: title = "Nothing generated yet"
+        case .all: title = "No takes"
+        }
+        return stateView(icon: "checkmark.circle", title: title,
+                         message: "\(matching) \(searching ? "matching " : "")take\(matching == 1 ? " is" : "s are") hidden by the \(statusFilter.label) filter.",
+                         color: Theme.comment, primaryTitle: "Show all",
+                         primaryAction: { statusFilter = .all })
+    }
+
     @ViewBuilder
     private var content: some View {
         if !vm.isSongwriterEnabled {
@@ -208,24 +413,30 @@ public struct SongwriterPopoverView: View {
                       message: error, color: Theme.red, primaryTitle: "Retry",
                       primaryAction: { vm.loadSongwriterSongs(allRevisions: true) }, secondaryTitle: "Settings",
                       secondaryAction: { vm.showSongwriterPopover = false; vm.settingsTab = .api; vm.showSettingsSheet = true })
-        } else if takes.isEmpty {
-            stateView(icon: query.isEmpty ? "music.note.list" : "magnifyingglass",
-                      title: query.isEmpty ? "No ready songs" : "No matching takes",
-                      message: query.isEmpty ? "Create or mark a song ready in Songwriter, then refresh." : "Try a different title, summary, genre, key, or take.",
-                      color: Theme.comment, primaryTitle: query.isEmpty ? "Refresh" : nil,
-                      primaryAction: query.isEmpty ? { vm.loadSongwriterSongs(allRevisions: true) } : nil)
+        } else if vm.songwriterSongs.isEmpty {
+            stateView(icon: "music.note.list", title: "No ready songs",
+                      message: "Create or mark a song ready in Songwriter, then refresh.",
+                      color: Theme.comment, primaryTitle: "Refresh",
+                      primaryAction: { vm.loadSongwriterSongs(allRevisions: true) })
+        } else if list.visible.isEmpty {
+            filteredEmptyState()
         } else {
             VStack(spacing: 0) {
                 tableHeader
                 Divider().background(Theme.border)
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(takes, id: \.uniqueId) { take in
-                            takeRow(take)
+                        ForEach(list.groups) { group in
+                            if group.isMultiTake {
+                                takeGroupView(group)
+                            } else {
+                                takeRow(group.takes[0])
+                            }
                             Divider().background(Theme.border.opacity(0.45))
                         }
                     }
                 }
+                .id(scrollIdentity)
             }
             .background(Theme.bgDark.opacity(0.45))
             .cornerRadius(7)
@@ -237,6 +448,7 @@ public struct SongwriterPopoverView: View {
     private enum Col {
         static let crafted: CGFloat = 120
         static let title: CGFloat = 230
+        static let status: CGFloat = 76
         static let genre: CGFloat = 110
         static let bpm: CGFloat = 44
         static let key: CGFloat = 56
@@ -244,13 +456,14 @@ public struct SongwriterPopoverView: View {
         static let type: CGFloat = 56
         static let length: CGFloat = 50
         static let abc: CGFloat = 40
-        static let queue: CGFloat = 240
+        static let queue: CGFloat = 154
     }
 
     private var tableHeader: some View {
         HStack(spacing: 0) {
             sortHeader("Crafted", column: .timestamp, width: Col.crafted, alignment: .leading)
             sortHeader("Song & Take", column: .title, width: Col.title, alignment: .leading)
+            sortHeader("Status", column: .status, width: Col.status, alignment: .leading)
             sortHeader("Genre", column: .genre, width: Col.genre, alignment: .leading)
             sortHeader("BPM", column: .bpm, width: Col.bpm, alignment: .center)
             sortHeader("Key", column: .key, width: Col.key, alignment: .center)
@@ -300,11 +513,10 @@ public struct SongwriterPopoverView: View {
             }
             .frame(width: Col.crafted, alignment: .leading)
 
-            // "<title> (Take N of M)" when the song has multiple takes; just the title
-            // otherwise. Take number/count come from the server's take_group.
+            // Grouped takes show "Take N of M"; their group header carries the song title.
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    Text(take.takeCount > 1 ? "\(take.title) (Take \(take.takeNumber) of \(take.takeCount))" : take.title)
+                    Text(take.takeCount > 1 ? "Take \(take.takeNumber) of \(take.takeCount)" : take.title)
                         .font(Theme.smallMedium)
                         .foregroundColor(Theme.fg)
                         .lineLimit(1)
@@ -319,6 +531,9 @@ public struct SongwriterPopoverView: View {
                     .lineLimit(1)
             }
             .frame(width: Col.title, alignment: .leading)
+
+            statusBadge(list.statuses[take.uniqueId] ?? .notGenerated)
+                .frame(width: Col.status, alignment: .leading)
 
             // Genre / subgenre
             VStack(alignment: .leading, spacing: 1) {
@@ -380,34 +595,22 @@ public struct SongwriterPopoverView: View {
             }
             .frame(width: Col.abc, alignment: .center)
 
-            // Per-row actions. take_count comes from the song's take_group, so "Queue all
-            // N takes" queues every take of this song in one click; "Queue take" queues
-            // just this one; "Load" imports it into the editor.
+            // Per-row actions. Multi-take songs queue their visible takes from the group
+            // header; each row queues or loads only its own take.
             HStack(spacing: 6) {
-                if take.takeCount > 1 {
-                    Button(action: { queueAllTakes(of: take) }) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "text.badge.plus").font(.system(size: 9))
-                            Text("Queue all \(take.takeCount)").font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundColor(Theme.green)
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Theme.green.opacity(0.18)).cornerRadius(4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Queue all \(take.takeCount) takes of \(take.title)")
-                }
-
-                Button(action: { vm.queueSongs([(id: take.id, revision: take.revision, title: take.title)], label: take.title) }) {
-                    Text(take.takeCount > 1 ? "Queue take" : "Queue").font(.system(size: 10, weight: .semibold))
+                let status = list.statuses[take.uniqueId] ?? .notGenerated
+                Button(action: { queue([take], label: take.title) }) {
+                    Text(status == .generated ? "Queue again" : "Queue").font(.system(size: 10, weight: .semibold))
                         .foregroundColor(Theme.green)
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(Theme.green.opacity(0.10)).cornerRadius(4)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(take.takeCount > 1 ? "Queue only Take \(take.takeNumber) of \(take.title)" : "Queue \(take.title)")
+                .disabled(status == .queued)
+                .opacity(status == .queued ? 0.4 : 1)
+                .help(status == .queued ? "Already in the render queue"
+                      : "Queue " + (take.takeCount > 1 ? "Take \(take.takeNumber) of " : "") + take.title)
 
                 Button(action: { vm.importSongwriterSong(take, revision: take.revision) }) {
                     Text("Load").font(.system(size: 10, weight: .semibold))
@@ -429,9 +632,79 @@ public struct SongwriterPopoverView: View {
         .onTapGesture { vm.importSongwriterSong(take, revision: take.revision) }
     }
 
+    private func statusBadge(_ status: SongwriterTakeStatus) -> some View {
+        let (label, color, help): (String, Color, String) = switch status {
+        case .notGenerated: ("New", Theme.blue, "Not rendered in this library yet")
+        case .changed: ("Updated", Theme.yellow, "Edited in Songwriter since its last render")
+        case .queued: ("Queued", Theme.cyan, "Waiting in the render queue")
+        case .generated: ("Generated", Theme.green, "Rendered in this library")
+        }
+        return Text(label)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(color.opacity(0.16))
+            .cornerRadius(4)
+            .help(help)
+    }
+
+    // MARK: - Take group (songs with several takes)
+
+    /// A song with several visible takes: one header with the title and the only
+    /// "Queue all" button, then the takes the current filter shows. The accent bar marks
+    /// the group without shifting the shared column layout.
+    private func takeGroupView(_ group: TakeGroup) -> some View {
+        let first = group.takes[0]
+        let total = first.takeCount
+        let pending = queueable(group.takes)
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 10))
+                    .foregroundColor(Theme.purple)
+                Text(first.title)
+                    .font(Theme.smallBold)
+                    .foregroundColor(Theme.fg)
+                    .lineLimit(1)
+                Text(group.takes.count == total ? "\(total) takes" : "\(group.takes.count) of \(total) takes")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Theme.purple)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Theme.purple.opacity(0.16))
+                    .cornerRadius(3)
+                Spacer()
+                if group.takes.count > 1 && !pending.isEmpty {
+                    Button(action: { queue(pending, label: "\(pending.count) takes of \(first.title)") }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "text.badge.plus").font(.system(size: 9))
+                            Text("Queue all \(pending.count)").font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(Theme.green)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Theme.green.opacity(0.18)).cornerRadius(4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Queue the \(pending.count) takes of \(first.title) shown below that are not already queued")
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+
+            ForEach(group.takes, id: \.uniqueId) { take in
+                Divider().background(Theme.border.opacity(0.3))
+                takeRow(take)
+            }
+        }
+        .background(Theme.purple.opacity(0.06))
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Theme.purple.opacity(0.75)).frame(width: 3)
+        }
+    }
+
     private var footer: some View {
         HStack {
-            Text("\(takes.count) take\(takes.count == 1 ? "" : "s")")
+            Text("Showing \(list.visible.count) of \(vm.songwriterSongs.count) take\(vm.songwriterSongs.count == 1 ? "" : "s")")
                 .font(.system(size: 9)).foregroundColor(Theme.comment)
 
             if let connected = vm.songwriterLastConnectedAt {
@@ -493,47 +766,48 @@ public struct SongwriterPopoverView: View {
         return String(format: "%d:%02d", m, s)
     }
 
-    private func timestampValue(_ song: SongwriterSongSummary) -> Date {
-        parseDate(song.created_at ?? song.updated_at) ?? .distantPast
+    private static let displayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "MMM d, HH:mm"
+        return formatter
+    }()
+    private static let isoFractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let isoStandard = ISO8601DateFormatter()
+    private static let fallbackFormatters: [DateFormatter] = [
+        "yyyy-MM-dd'T'HH:mm:ss.SSSSSSZ",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd HH:mm:ss"
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter
     }
 
     // Always render in the device's current local time zone.
     private func timestampText(_ song: SongwriterSongSummary) -> String {
-        let date = timestampValue(song)
-        guard date != .distantPast else { return "—" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale.current
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "MMM d, HH:mm"
-        return formatter.string(from: date)
+        guard let date = list.dates[song.uniqueId], date != .distantPast else { return "—" }
+        return Self.displayFormatter.string(from: date)
     }
 
-    // Parse server timestamps. ISO-8601 (with or without fractional seconds and zone)
-    // is treated as absolute time; bare values are interpreted as UTC. Either way the
-    // Date is absolute, and the formatter above renders it in the local zone.
-    private func parseDate(_ value: String) -> Date? {
-        let isoFractional = ISO8601DateFormatter()
-        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = isoFractional.date(from: value) { return d }
-
-        let isoStandard = ISO8601DateFormatter()
-        isoStandard.formatOptions = [.withInternetDateTime]
-        if let d = isoStandard.date(from: value) { return d }
-
-        for format in [
-            "yyyy-MM-dd'T'HH:mm:ss.SSSSSSZ",
-            "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-            "yyyy-MM-dd'T'HH:mm:ssZ",
-            "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
-            "yyyy-MM-dd'T'HH:mm:ss",
-            "yyyy-MM-dd HH:mm:ss"
-        ] {
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.calendar = Calendar(identifier: .gregorian)
-            df.timeZone = TimeZone(secondsFromGMT: 0)
-            df.dateFormat = format
-            if let d = df.date(from: value) { return d }
+    // Parse server timestamps. ISO-8601 (with or without fractional seconds and zone) is
+    // absolute time; bare values are interpreted as UTC. Formatters are shared because
+    // building them per row would dominate the cost of a large list.
+    private static func parseDate(_ value: String) -> Date? {
+        if let date = isoFractional.date(from: value) ?? isoStandard.date(from: value) { return date }
+        for formatter in fallbackFormatters {
+            if let date = formatter.date(from: value) { return date }
         }
         return nil
     }

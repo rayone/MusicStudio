@@ -24,7 +24,7 @@ public struct SetupView: View {
                             Text("MusicStudio")
                                 .font(.system(size: 24, weight: .bold))
                                 .foregroundColor(Theme.fg)
-                            Text("Apple Silicon Dual-Model Workstation (MiniMax Music 3 & YuE2-3B)")
+                            Text("Apple Silicon music workstation (\(ModelFamily.allCases.map(\.displayName).joined(separator: " & ")))")
                                 .font(Theme.body)
                                 .foregroundColor(Theme.comment)
                         }
@@ -118,7 +118,7 @@ public struct SetupView: View {
                     .font(.system(size: 14))
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(setupManager.profile.recommendationBadge(for: .minimax_music3))
+                    Text(setupManager.profile.recommendationBadge(for: .primary))
                         .font(Theme.bodyBold)
                         .foregroundColor(Theme.fg)
                     Text(setupManager.profile.tierNotes)
@@ -194,7 +194,7 @@ public struct SetupView: View {
                     .buttonStyle(.bordered)
                     .tint(Theme.blue)
                 }
-                Text("Stores downloaded weights for MiniMax Music 3 and YuE2-3B.")
+                Text("Stores downloaded weights for \(ModelFamily.allCases.map(\.displayName).joined(separator: " and ")).")
                     .font(Theme.small)
                     .foregroundColor(Theme.comment)
             }

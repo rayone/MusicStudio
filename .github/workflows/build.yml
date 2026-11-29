@@ -23,6 +23,7 @@ jobs:
       - name: Build MusicStudio.app
         env:
           BUILD: ${{ github.run_number }}
+          DEPLOY: "0"
         run: ./build.command --release
 
       - name: Verify bundle
@@ -32,14 +33,16 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' MusicStudio.app/Contents/Info.plist
           test -x MusicStudio.app/Contents/Resources/bin/uv
           test -f MusicStudio.app/Contents/Resources/studio.py
-          test -f MusicStudio.app/Contents/Resources/engine-requirements.txt
+          test -f MusicStudio.app/Contents/Resources/engines/yue2/plugin.json
+          test -f MusicStudio.app/Contents/Resources/engines/minimax-music3/plugin.json
+          test -f MusicStudio.app/Contents/Resources/engine_runner.py
           test ! -e MusicStudio.app/Contents/Resources/backups
 
       - name: Python engine syntax check
-        run: python3 -m py_compile Resources/studio.py Resources/netaudio.py Resources/songbench/*.py
+        run: python3 -m py_compile Resources/studio.py Resources/engine_runner.py Resources/user_rating.py Resources/netaudio.py Resources/songbench/*.py Resources/engines/*/src/plugin.py
 
       - name: Python unit tests
-        run: python3 -m unittest discover -s tests -p "test_*.py"
+        run: bin/uv run --no-project --with mutagen==1.48.1 python3 -m unittest discover -s tests -p "test_*.py"
 
       - uses: actions/upload-artifact@v4
         with:

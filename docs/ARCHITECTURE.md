@@ -16,7 +16,7 @@ flowchart LR
         SWC["SongwriterAPI client"]
     end
 
-    subgraph Py["Python 3.12 venv (~/.MusicStudio/venv)"]
+    subgraph Py["Python 3.14.7 venv (~/.MusicStudio/venv)"]
         W["studio.py worker"]
         OS["studio.py one-shot commands<br/>search, spectrogram, effect, convert, songbench"]
         MM["MiniMax wrapper<br/>(mlx-audio)"]
@@ -50,8 +50,9 @@ flowchart LR
 | `Sources/StudioViewModel.swift` | Central `ObservableObject`. Holds Create/Studio state, spawns every Python process, parses worker events into logs and progress, computes ETAs, manages plugins and the sleep assertion. |
 | `Sources/DB.swift` | Thin wrapper over the SQLite C API. Serial dispatch queue, WAL mode, 5 s busy timeout. Reads templates, history, queue; enqueues/cancels jobs; ETA calibration query. |
 | `Sources/SetupManager.swift` | First-run bootstrap: directories, seed DB copy, `uv`, venv, pip installs, `studio.py init`. |
-| `Sources/ModelCatalog.swift` | `ModelDefinition` / `ModelCapabilities` types, loads `catalog.json`, local availability check, RAM-based recommendation. |
-| `Sources/SystemProfile.swift` | Reads RAM, chip name, performance cores, `iogpu.wired_limit_mb`, Metal limits. Maps RAM to recommended quantization. |
+| `Sources/ModelCatalog.swift` | `ModelFamily` (one per bundled engine) and `ModelDefinition`, built from each engine manifest's `engine.variants`; local availability check; RAM-based recommendation. |
+| `Sources/EngineCatalog.swift` | Reads `Resources/engines/*/plugin.json`: controls, presets, prompt format, instrumental and lyric tags, time estimate. |
+| `Sources/SystemProfile.swift` | Reads RAM, chip name, performance cores, `iogpu.wired_limit_mb`, Metal limits. Recommendation text comes from each variant's `recommended_min_ram_gb`. |
 | `Sources/HuggingFace.swift` | Hub search, repo file tree, resumable-by-size file downloads, optional bearer token. |
 | `Sources/SongwriterAPI.swift` | Songwriter client: URL/token validation, `GET /v1/songs`, `GET /v1/songs/{id}`, error strings. |
 | `Sources/AudioEngine.swift` | Playback graph `AVAudioPlayerNode -> [AU effect] -> mainMixer`, plus offline AU rendering for saving. |
@@ -60,7 +61,8 @@ flowchart LR
 | `Sources/SaveFormatPicker.swift` | Format accessory view for the save panel. |
 | `Sources/Theme.swift` | Colors and fonts. |
 | `Sources/Views/ContentView.swift` | Main window: header, Create and Studio tabs, console. Shows the ABC editor only when `vm.usesAbcScore`. |
-| `Sources/Views/StyleLibraryView.swift` | Preset library, filters, keyword chips, AI Search / Text Match toggle, prompt/tagline editor. |
+| `Sources/Views/StyleLibraryView.swift` | Preset library, search field, filters, keyword chips, prompt/tagline editor. |
+| `Sources/PresetSearch.swift` | Word index and relevance scoring for the preset search. |
 | `Sources/Views/LyricsEditorView.swift` | Lyrics editor with family-specific section tag buttons. |
 | `Sources/Views/AbcEditorView.swift` | ABC score editor (import, export, copy, clear). |
 | `Sources/Views/ParameterView.swift` | Duration, steps, guidance, CoT, seed, format, batch, instrumental. |
@@ -74,11 +76,11 @@ flowchart LR
 | `Sources/Views/SongwriterPopoverView.swift`, `SongwriterSettingsView.swift` | Songwriter song picker and settings. |
 | `Sources/Views/NewTemplateSheet.swift` | Create a new style preset. |
 | `Resources/studio.py` | The whole Python engine and CLI (schema, migrations, generation, analysis, tagging, conversion, search, plugins, mastering, Songwriter reporting). |
-| `Resources/catalog.json` | Model catalog (ids, repos, quantization, sizes, RAM guidance, capabilities). Read by both Swift and Python. |
+| `Resources/user_rating.py` | The listener's 0.0–10.0 score in an MP3's ID3 `POPM` frame (email `MusicStudio`, byte `round(1 + score × 254 / 10)`): read, write, clear. Used by `studio.py rate`. |
 | `Resources/requirements.txt` | Pinned Python dependencies for the main venv. |
-| `Resources/engine-requirements.txt` | YuE2 engine (`mlx-yue`, provides `lyra`), pinned to a commit, installed with `--no-deps`. |
+| `Resources/engines/<id>/` | Music engine plugins (`docs/ENGINE_PLUGINS.md`): manifest, source, pinned requirements, README with preset timings. Installed by setup into `~/.MusicStudio/engines/<id>/<version>/`. |
 | `Resources/seed_studio.db` | Seed database with the style preset library. |
-| `Resources/embeddings.npy`, `Resources/embedding_ids.npy` | Precomputed AI Search vectors (5,678 x 1024, float32) and their prompt ids. |
+| `Resources/embeddings.npy`, `Resources/embedding_ids.npy` | Precomputed related-preset search vectors (5,678 x 1024, float32) and their prompt ids. |
 | `Resources/songbench/` | SongBench evaluator integration (Tencent license, academic use only). |
 | `Resources/songbench-reference-requirements.txt` | PyTorch/MuQ runtime for SongBench, installed into a separate venv on first evaluation. |
 | `Resources/AppIcon.icns` | App icon. |
@@ -97,7 +99,7 @@ Every Python call is a `Process` running `~/.MusicStudio/venv/bin/python3` again
 |---|---|---|---|
 | `startWorkerIfNeeded()` | `studio.py --db <db> --output-dir <out> worker` | Runs until the queue drains | Streaming JSON events |
 | `evaluateGeneration()` | `studio.py --db <db> songbench <file> --generation-id <id>` | One track | Streaming JSON events (same parser as worker) |
-| `performAiSearch()` | `studio.py --db <db> search <query> --limit 60` | One-shot | JSON array, sliced from first `[` to last `]` |
+| `runRelatedSearch()` | `studio.py --db <db> search <query> --limit 60` | One-shot, one at a time | JSON array on the last line starting with `[` |
 | `requestSpectrogram()` | `studio.py spectrogram <file>` | One-shot | JSON object with `path` |
 | `loadPlugin()` | `studio.py effect <file> --plugin <path> --list-params` | One-shot | JSON object with parameters |
 | VST3 preview/save | `studio.py effect <file> --plugin <path> --raw name=value ... --output <wav>` | One-shot | Last JSON line (`status: ok` or `error`) |
@@ -180,7 +182,9 @@ flowchart TD
 
 ### File naming
 
-`stamp = time.strftime("%Y%m%d_%H%M%S")`. Songwriter-imported jobs carry `songwriter_title` in `params`; the stem becomes `safe_filename_stem(title) + "_" + stamp`, otherwise `song_<stamp>`. `safe_filename_stem` replaces `/ \ : * ? " < > |` and control characters with spaces, collapses whitespace, trims spaces and dots, and caps at 80 characters. Collisions get `_02`, `_03`, and so on.
+`output_naming.py` allocates `[Song Title].[Take Number].wav`; conversion keeps that stem. The title comes from queued song metadata or the linked preset, falling back to `Untitled`, and is saved in `generations.title`. `safe_filename_stem` replaces filename-unsafe characters with spaces, collapses whitespace, trims spaces and dots, and caps the stem at 80 characters. NFC/casefolded stems share an atomic SQLite take counter; `generations.take_number` records the reserved number. Allocation checks every delivered format and companion, not just WAVs. Reservations commit before model work, so failures may leave gaps.
+
+`rename-outputs` previews against an in-memory database snapshot; applying is explicit. The rename module holds an immediate SQLite transaction while planning and moving files, uses no-clobber hard-link/unlink moves through temporary names, and keeps a durable recovery journal. It updates generation, companion, JSON metadata and matching job paths together. Database backups include committed WAL data. Missing files are reported without deleting their records.
 
 ### Prompt rendering
 
@@ -194,7 +198,7 @@ Switching model family in the UI re-renders the caption (`rerenderCaptionForMode
 ### MiniMax Music 3
 
 1. Token budget. `count_prompt_tokens()` uses the model's tokenizer when it can load it (`exact`) and falls back to `len / 3.5` plus 24 framing tokens (`estimate`). Hard ceiling `MINIMAX_MAX_PROMPT_TOKENS = 5000`, working budget `DEFAULT_PROMPT_TOKEN_BUDGET = 4500`. Over budget, `trim_prompt_for_budget()` drops lyric lines from the end and logs `Prompt exceeded budget (N tokens > 4500). Auto-trimmed K lyric line(s) to M tokens.`
-2. Wrapper. `write_minimax_wrapper()` writes a small script that imports `mlx_audio.music.models.minimax_music3`, sets `DIT_CFG_SCALE` to the guidance value and `AR_CFG_SCALE` to 1.0, sets the MLX wired limit to 75% of RAM, and monkey-patches `generate_frame_hiddens` and `denoise_chunk` to emit JSON progress. It then calls `mlx_audio.music.generate.main()`.
+2. Wrapper. `write_minimax_wrapper()` writes a small script that imports `mlx_audio.music.models.minimax_music3` and sets the flow-stage guidance to the Guidance value. The model modules copy `DIT_CFG_SCALE` by name when they load, so the wrapper sets it on `minimax_music3` itself, not only on `config`. The token stage keeps the model's own guidance (`AR_CFG_SCALE` 1.5). The wrapper also sets the MLX wired limit to 75% of RAM and monkey-patches `generate_frame_hiddens` and `denoise_chunk` to emit JSON progress. It then calls `mlx_audio.music.generate.main()`.
 3. Semantic/AR stage. The Qwen3-based LM generates 25 frames per second of audio until EOS or the frame cap. Progress every 25 frames (`stage=ar`).
 4. Flow stage. The DiT solves latent chunks with `steps` Euler steps each (`stage=dit`).
 5. The wrapper writes the WAV.
@@ -219,7 +223,7 @@ The legacy `generate.py` path also receives `--steps` and `--max-semantic-tokens
 1. Loudness (`normalize_audio_lufs`). Measures BS.1770 integrated loudness with `mlx_audio.dsp`, applies gain to -14 LUFS, applies a soft tanh limiter if the peak exceeds -1 dBTP, copies the untouched file to `<stem>_raw.wav`, and rewrites the WAV as 16-bit PCM. Failure is logged as a warning and the track continues.
 2. Analysis (`analyze_audio`). librosa tempo, beat count, onset rate, Krumhansl-Schmuckler key/scale, Camelot key, spectral centroid/rolloff/flatness, brightness, warmth, tempo stability, plus loudness range. A measured BPM within 3 of double or half the preset's BPM is snapped to the preset value.
 3. Convert (`convert_audio`). MP3 via `lameenc` at 320 kbps (through a 16-bit intermediate when needed), M4A (AAC) and FLAC via `/usr/bin/afconvert`. On success the WAV is deleted; on failure the WAV is kept and a warning is logged.
-4. Tags (`tag_audio_file`). ID3v2.4 for MP3 and WAV, MP4 atoms for M4A, Vorbis comments for FLAC. Standard fields plus namespaced groups `GEN_*`, `TARGET_*`, `DSP_*`, `NORM_*`, later `SB_*`. Album is `MusicStudio Batch <batch_id>`.
+4. Tags (`tag_audio_file`). ID3v2.4 for MP3 and WAV, MP4 atoms for M4A, Vorbis comments for FLAC. Standard fields plus namespaced groups `GEN_*`, `TARGET_*`, `DSP_*`, `NORM_*`, later `SB_*`. Artist is `<model name> · Seed <seed>`, Album Artist the model, Album the song title, Track the take number, and Year the take's generation year (`TDRC`, MP4 `©day`, Vorbis `DATE`) (`identity_tags`). Genre is a multi-value TCON built by `genre_tags.id3_genres` from the requested genre/subgenre: the closest ID3v1 genre name, the genre, then the subgenre unless it names a scene; the request itself is kept in `TARGET_GENRE`/`TARGET_SUBGENRE`. `GEN_*` carries the full replication inputs (`GEN_STYLE`, `GEN_COT`, `GEN_ABC_SCORE`, `GEN_BATCH_ID`, `GEN_SONGWRITER_ID`, `GEN_SONGWRITER_REVISION`). `retag` rewrites these on existing files.
 5. DB insert. The `generations` row and the job's `done` status are committed together.
 6. `complete` event to the UI.
 7. SongBench evaluation (`run_songbench_evaluation`), isolated so its failure never fails the job.
@@ -259,7 +263,7 @@ stateDiagram-v2
 | `prompts` | Style presets (title, genre, subgenre, BPM, key, scale, vocal, pro tip; migrations add `time_signature`, `vocal_register`, `mood_arc`, `core_palette`, `language`). |
 | `prompt_segments` | Structured caption pieces per preset (section, field, ordinal, enabled). |
 | `keywords`, `prompt_keywords` | Two-tier keyword vocabulary and its many-to-many link. |
-| `prompts_fts` | Standalone FTS5 index (title, body, tags) with sync triggers, used by Text Match. |
+| `prompts_fts` | Standalone FTS5 index (title, body, tags) kept in sync by triggers. The app's search no longer reads it. |
 | `lyrics`, `prompt_lyrics` | Lyrics library and preset links. |
 | `jobs` | Queue (see above). |
 | `generations` | One row per rendered track: parameters, file paths, size, elapsed time, loudness timings, analysis JSON, Songwriter identity and report status. |
@@ -267,14 +271,14 @@ stateDiagram-v2
 
 ### Migrations
 
-The schema version is `PRAGMA user_version`. `CURRENT_SCHEMA_VERSION = 10`; the seed database ships at v9, so the first worker run migrates it to v10. Migrations are registered with `@register_migration(from_version)` and applied in order by `apply_migrations()`, which runs on `init`, `worker`, `songbench`, `reconcile` and `schema --migrate`. The policy from `studio.py`:
+The schema version is `PRAGMA user_version`. `CURRENT_SCHEMA_VERSION = 16`; the seed database ships at v9. Version 11 added decimal user scores; version 12 adds canonical song titles, audio take numbers and reservation counters; version 13 adds `generations.audio_duration`, the measured length of the delivered file (backfilled from each file, or its analysed `duration_ms` if unreadable); version 14 records rename commits; version 15 replaces `user_score` with `user_rating`, the score also written into MP3s; version 16 makes `user_rating` a REAL from 0.0 to 10.0 in steps of 0.1. `generations.duration` remains the requested length. Migrations are registered with `@register_migration(from_version)` and applied in order by `apply_migrations()`, including `init`, `generate`, `worker`, `songbench`, `reconcile`, `rate`, `schema --migrate` and an applied `rename-outputs`. Renaming existing files is never an implicit schema migration. The policy from `studio.py`:
 
 > 1. Never silently reinterpret an existing field. Changing the meaning of a column requires a migration and a version bump, not a code change that assumes new semantics.
 > 2. Additive changes are still migrations. Adding a column bumps the version, so a database can always report what shape it is.
 > 3. Every removal or rename gets a migration entry that transforms the old shape into the new one.
 > 4. Migrations run inside a transaction. A failure rolls back rather than leaving a half-migrated database.
 
-When adding a migration: bump `CURRENT_SCHEMA_VERSION`, add a `@register_migration(N)` function with a docstring (shown by `schema --status`), and update `SCHEMA_SQL` so fresh databases match.
+When adding a migration: bump `CURRENT_SCHEMA_VERSION` and add a `@register_migration(N)` function with a docstring (shown by `schema --status`). Fresh databases start from a copy of `Resources/seed_studio.db` (`init` copies it when the DB has no tables), so the seed and every existing database reach the current schema through the same migration chain. `apply_migrations` holds an exclusive `flock` on `<db>.migrate.lock` so concurrent processes migrate once. The app runs `schema --migrate` once at launch, before loading history.
 
 ### Backups
 
@@ -303,11 +307,11 @@ sequenceDiagram
     S->>FS: create home, bin, engines/yue2, models, output
     S->>FS: copy seed_studio.db, embeddings.npy, embedding_ids.npy (if absent)
     S->>S: locate uv (bundle bin/uv, ~/.MusicStudio/bin/uv, PATH)
-    S->>UV: uv venv ~/.MusicStudio/venv --python 3.12
+    S->>UV: uv venv ~/.MusicStudio/venv --python 3.14.7
     S->>UV: uv pip install -r requirements.txt
     S->>UV: uv pip install --no-deps -r engine-requirements.txt
     S->>PY: studio.py --db studio.db init
-    PY->>FS: schema, seed models, migrations
+    PY->>FS: seed copy (empty DB only), seed models, migrations
     S->>U: Setup complete
 ```
 
@@ -319,21 +323,21 @@ Notes:
 
 ## Model catalog and availability
 
-`Resources/catalog.json` is the single source for model definitions. Swift decodes it into `ModelDefinition` (falling back to two hard-coded defaults if it cannot be read); Python reads it in `seed_models()`.
+Models come from the bundled engine manifests: each `Resources/engines/<id>/plugin.json` lists its models in `engine.variants` (`docs/ENGINE_PLUGINS.md`). Swift (`ModelCatalog.bundledModels`) and Python (`seed_models()`) read the same lists, so a new engine adds its models without code changes. A manifest that fails to decode is skipped, with an `Engine <folder>: plugin.json is invalid` line on stderr.
 
-| Family | Variants | Backend | Repo |
-|---|---|---|---|
-| MiniMax Music 3 | `mxfp8` (recommended), `4bit`, `6bit`, `8bit`, `bf16` | `mlx` | `mlx-community/MiniMax-Music3-<quant>` |
-| YuE2-3B | `8bit` (recommended), `bf16` | `mlx-yue` | `vanch007/mlx-Yue2-3B` (VAE `m-a-p/YuE2-Vae`) |
+| Family | Variants | Repo |
+|---|---|---|
+| MiniMax Music 3 | `mxfp8` (recommended), `4bit`, `6bit`, `8bit`, `bf16` | `mlx-community/MiniMax-Music3-<quant>` |
+| YuE2-3B | `8bit` (recommended), `bf16` | `vanch007/mlx-Yue2-3B` (VAE `m-a-p/YuE2-Vae`) |
 
 There are two availability checks:
 
-- Swift (`ModelDefinition.isAvailableLocally`), used by the picker: `<modelsDirectory>/<weights_path>/config.json` exists, and for YuE2 also `ar-<quant>.safetensors`. Missing models show `Weights not yet downloaded to disk`.
-- Python (`seed_models()`), stored in `models.available` / `unavailable_reason` on every `init`, `models` and worker start. In order: weights directory found (`config.json`, `model.safetensors` or `conversion.json`, under the models folder or `~/Library/Application Support/YuE2Mac/Models`); `mlx` imports; YuE2 manifest validates; `lyra` imports or a legacy `generate.py` exists; YuE2 precision file exists. `studio.py models` prints the result.
+- Swift (`ModelDefinition.isAvailableLocally`), used by the picker: the variant's `required_file` (YuE2: `ar-<quant>.safetensors`), else `config.json`, exists in `<modelsDirectory>/<weights_path>`. Missing models show `Weights not yet downloaded to disk`.
+- Python (`seed_models()`), stored in `models.available` / `unavailable_reason` on every `init`, `models` and worker start. In order: weights directory found (`config.json`, `model.safetensors` or `conversion.json`, under the models folder or `~/Library/Application Support/YuE2Mac/Models`); the engine for that family is installed; the variant's `required_file`, when set, exists in the weights folder. `studio.py models` prints the result.
 
 Downloads (`HuggingFaceClient.downloadModel`) list the repo tree via `https://huggingface.co/api/models/<repo>/tree/main?recursive=true`, then fetch each file from `/resolve/main/`, skipping files already present with the right size. An optional token from the `hfToken` setting is sent as a bearer header. The YuE2 VAE repo is not downloaded by this button.
 
-RAM recommendations (`SystemProfile`): MiniMax `4bit` from 14 GB, `6bit` from 22 GB, `mxfp8` from 30 GB, `8bit` from 60 GB, `bf16` from 90 GB, none below 14 GB. YuE2 `8bit` from 22 GB and `bf16` from 44 GB; below 22 GB it recommends `4bit`, which the v0.1.0 catalog does not ship.
+RAM recommendations (`ModelCatalog.recommendedModel`): the variant with the largest `recommended_min_ram_gb` that fits this Mac's memory, else the smallest. A fresh install starts on the recommended variant of the engine with the lowest `order` (MiniMax Music 3).
 
 ## Audio plugin hosting
 
@@ -350,16 +354,15 @@ Controls are sent as normalized 0..1 `--raw name=value` positions, the same scal
 
 The mastering chain (`studio.py master`: optional HF air lift, artifact reduction, 3-band EQ, loudness target) is available from the CLI.
 
-## Semantic search
+## Preset search
 
-AI Search is the default library search mode; the toggle switches to Text Match.
+The library has one search. `StudioViewModel.filterTemplates()` builds the list from two parts.
 
-- Index: `embeddings.npy` (5,678 x 1024 float32, L2-normalized) and `embedding_ids.npy` (prompt ids), shipped in the bundle and copied to `~/.MusicStudio` on setup. `studio.py` prefers the home copies and falls back to the bundle.
-- Query: `studio.py search` loads `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ` through `mlx_lm.load` (downloaded to the Hugging Face cache on first use), mean-pools the hidden states, normalizes, and takes dot products. The top 60 prompt rows are returned with scores.
-- UI: AI Search runs for queries of 3 or more characters. Results are matched back to loaded templates by id, slug or title. If the process fails or returns nothing, the view falls back to the Text Match filter silently.
-- Text Match: multi-term filtering over the loaded presets plus the `prompts_fts` FTS5 index.
+- Word matches: `PresetSearchIndex` (`Sources/PresetSearch.swift`) stores each preset's sorted unique words for three fields: title; style (genre, subgenre, vocal, source, key, scale, register, language, BPM, tags, moods, instruments); description (caption, production tip, mood arc, palette). Text is lowercased and accent-folded. Every query word must start a word in the preset; one-letter words must match whole. Each word scores by its best field (title 100, style 30, description 10; whole-word matches x1.1), and a multi-word query found as a phrase in the title adds 50. Filler words are dropped unless the query has nothing else. A binary search per word and field keeps each keystroke to about 15 ms over 5,680 presets; the index builds in about 0.3 s when presets load.
+- Related presets: `runRelatedSearch()` runs `studio.py search` for queries of 3+ characters, 0.5 s after typing pauses, one process at a time. A query typed meanwhile runs when the current one finishes, and results are only shown for the query they were computed for. The engine loads `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ` through `mlx_lm.load` (downloaded to the Hugging Face cache on first use), mean-pools and normalizes the query, and takes dot products against `embeddings.npy` (5,678 x 1024 float32, L2-normalized) and `embedding_ids.npy`. The top 60 prompt ids, minus word matches, are appended in similarity order. If the process fails, a warning is logged and only word matches are shown.
+- Filters and keyword chips apply to both parts. Sorting: `sortColumn == "match"` orders word matches by score and keeps related presets in similarity order; a column sort orders each part by that column.
 
-The index is static. Presets you create are found by Text Match but have no embedding until the index is rebuilt.
+The embedding index is static. Presets you create are found by word matches but have no embedding until the index is rebuilt.
 
 ## ETA calibration
 
@@ -406,11 +409,11 @@ Files under `~/.MusicStudio`:
 
 | Path | Contents |
 |---|---|
-| `venv/` | Main Python 3.12 environment |
+| `venv/` | Main Python 3.14.7 environment |
 | `venvs/songbench-reference/` | SongBench CPU runtime (PyTorch, MuQ), created on first evaluation |
 | `studio.db` (+ `-wal`, `-shm`) | Database |
 | `backups/` | Pre-migration backups (5 newest) |
-| `embeddings.npy`, `embedding_ids.npy` | AI Search index |
+| `embeddings.npy`, `embedding_ids.npy` | Related-preset search index |
 | `models/` | Weights (default location); `models/evaluators/songbench-reference-cpu/` holds the SongBench checkpoint |
 | `output/` | Tracks (default location), `_raw.wav` pre-loudness copies, `.abc` sidecars, `.<stem>.spectrogram.png` caches |
 | `queue-abc/` | ABC score snapshots for queued jobs |

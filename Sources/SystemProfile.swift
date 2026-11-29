@@ -70,57 +70,24 @@ public struct SystemProfile: Equatable {
         return "\(rounded) GB"
     }
 
-    public var recommendedMiniMaxVariant: String? {
-        if physicalMemoryGB < 14.0 {
-            return nil // Unsupported
-        } else if physicalMemoryGB < 22.0 {
-            return "4bit"
-        } else if physicalMemoryGB < 30.0 {
-            return "6bit"
-        } else if physicalMemoryGB < 60.0 {
-            return "mxfp8"
-        } else if physicalMemoryGB < 90.0 {
-            return "8bit"
-        } else {
-            return "bf16"
-        }
-    }
-
-    public var recommendedYuE2Variant: String {
-        if physicalMemoryGB < 22.0 {
-            return "4bit"
-        } else if physicalMemoryGB < 44.0 {
-            return "8bit"
-        } else {
-            return "bf16"
-        }
-    }
-
+    /// The recommended variant of a family on this Mac, from each variant's
+    /// `recommended_min_ram_gb` in the engine manifest.
     public func recommendationBadge(for family: ModelFamily) -> String {
-        switch family {
-        case .minimax_music3:
-            if let variant = recommendedMiniMaxVariant {
-                return "✨ Recommended for \(memoryDisplay): \(variant)"
-            } else {
-                return "⚠️ \(memoryDisplay) RAM below 16 GB minimum"
-            }
-        case .yue2:
-            let variant = recommendedYuE2Variant
-            return "✨ Recommended for \(memoryDisplay): \(variant)"
+        guard let model = ModelCatalog.recommendedModel(for: family, profile: self) else {
+            return "No \(family.displayName) model is available"
         }
+        if physicalMemoryGB < Double(model.recommended_min_ram_gb) {
+            return "⚠️ \(memoryDisplay) is below the \(model.recommended_min_ram_gb) GB \(model.name) needs"
+        }
+        return "✨ Recommended for \(memoryDisplay): \(model.name)"
     }
 
+    /// One line naming each bundled engine's recommended model on this Mac.
     public var tierNotes: String {
-        if physicalMemoryGB >= 90.0 {
-            return "Host has \(memoryDisplay) unified memory. Uncompressed bf16 models recommended for maximum acoustic fidelity with zero memory pressure."
-        } else if physicalMemoryGB >= 44.0 {
-            return "Host has \(memoryDisplay) unified memory. YuE2 bf16 and MiniMax 8bit/mxfp8 operate with high fidelity and generous headroom."
-        } else if physicalMemoryGB >= 28.0 {
-            return "Host has \(memoryDisplay) unified memory. mxfp8 and 8bit offer near-lossless acoustic fidelity and fast decode."
-        } else if physicalMemoryGB >= 14.0 {
-            return "Host has \(memoryDisplay) unified memory. 4bit quantization recommended to ensure smooth generation without memory pressure."
-        } else {
-            return "Host has \(memoryDisplay) unified memory. High memory pressure risk; 4bit YuE2 supported with clamped generation lengths."
+        let picks = ModelFamily.allCases.compactMap { family in
+            ModelCatalog.recommendedModel(for: family, profile: self).map { "\(family.displayName): \($0.quantization)" }
         }
+        let summary = "Host has \(memoryDisplay) unified memory."
+        return picks.isEmpty ? summary : "\(summary) Recommended: \(picks.joined(separator: ", "))."
     }
 }

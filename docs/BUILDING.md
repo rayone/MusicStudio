@@ -104,7 +104,7 @@ To check a dependency change before shipping, reproduce the bootstrap in a throw
 
 ```bash
 T=$(mktemp -d)
-bin/uv venv "$T/venv" --python 3.12
+bin/uv venv "$T/venv" --python 3.14.7
 bin/uv pip install --python "$T/venv/bin/python" -r Resources/requirements.txt
 bin/uv pip install --python "$T/venv/bin/python" --no-deps -r Resources/engine-requirements.txt
 "$T/venv/bin/python" -c "import lyra, mlx_audio, pedalboard, librosa; print('ok')"
@@ -117,11 +117,65 @@ Existing users don't re-run setup automatically. After changing requirements, te
 
 ## Regenerating the app icon
 
-`Resources/AppIcon.icns` was rendered programmatically with AppKit (a Tokyo Night palette waveform with sparkles) and packed with `iconutil`. To replace it, create a `MusicStudio.iconset` folder containing `icon_16x16.png` … `icon_512x512@2x.png`, then run:
+`Glowing Rainbow Waveform Ribbon.png` is the source artwork. The renderer trims the artwork's transparent margins, then centers the ribbon on an opaque Tokyo Night `#1a1b26` square (`Theme.bg`), scaled to fit 86% of the width and 62% of the height without distortion. macOS masks the square to its icon shape. Core Graphics renders all standard and Retina sizes, `iconutil` packs `Resources/AppIcon.icns`, and the 256-pixel rendering supplies the documentation thumbnail:
 
 ```bash
-iconutil -c icns MusicStudio.iconset -o Resources/AppIcon.icns
-sips -s format png -z 256 256 Resources/AppIcon.icns --out docs/images/icon.png
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+swift - "Glowing Rainbow Waveform Ribbon.png" "$work/MusicStudio.iconset" <<'SWIFT'
+import CoreGraphics
+import Foundation
+import ImageIO
+
+let arguments = CommandLine.arguments
+let destination = URL(fileURLWithPath: arguments[2], isDirectory: true)
+try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+let imageSource = CGImageSourceCreateWithURL(URL(fileURLWithPath: arguments[1]) as CFURL, nil)!
+let artwork = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)!
+let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+
+// Trim transparent margins so the ribbon can fill the tile.
+let width = artwork.width, height = artwork.height
+var pixels = [UInt8](repeating: 0, count: width * height * 4)
+var minX = width, minY = height, maxX = -1, maxY = -1
+pixels.withUnsafeMutableBytes { buffer in
+    let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                            bytesPerRow: width * 4, space: colorSpace, bitmapInfo: bitmapInfo)!
+    context.draw(artwork, in: CGRect(x: 0, y: 0, width: width, height: height))
+    for y in 0..<height {
+        for x in 0..<width where buffer[(y * width + x) * 4 + 3] >= 12 {
+            minX = min(minX, x); maxX = max(maxX, x)
+            minY = min(minY, y); maxY = max(maxY, y)
+        }
+    }
+}
+let ribbon = artwork.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1))!
+
+let background = CGColor(srgbRed: 0x1a / 255.0, green: 0x1b / 255.0, blue: 0x26 / 255.0, alpha: 1)
+for size in [16, 32, 128, 256, 512] {
+    for scale in [1, 2] {
+        let side = size * scale
+        let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                bytesPerRow: 0, space: colorSpace, bitmapInfo: bitmapInfo)!
+        context.setFillColor(background)
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        context.interpolationQuality = .high
+        let canvas = CGFloat(side)
+        let factor = min(canvas * 0.86 / CGFloat(ribbon.width), canvas * 0.62 / CGFloat(ribbon.height))
+        let drawWidth = CGFloat(ribbon.width) * factor, drawHeight = CGFloat(ribbon.height) * factor
+        context.draw(ribbon, in: CGRect(x: (canvas - drawWidth) / 2, y: (canvas - drawHeight) / 2,
+                                        width: drawWidth, height: drawHeight))
+        let suffix = scale == 2 ? "@2x" : ""
+        let url = destination.appendingPathComponent("icon_\(size)x\(size)\(suffix).png") as CFURL
+        let output = CGImageDestinationCreateWithURL(url, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(output, context.makeImage()!, nil)
+        precondition(CGImageDestinationFinalize(output))
+    }
+}
+SWIFT
+iconutil -c icns "$work/MusicStudio.iconset" -o Resources/AppIcon.icns
+cp "$work/MusicStudio.iconset/icon_128x128@2x.png" docs/images/icon.png
 ```
 
 ## Continuous integration

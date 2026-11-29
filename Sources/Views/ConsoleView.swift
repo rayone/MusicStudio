@@ -177,6 +177,9 @@ public struct ConsoleTextView: NSViewRepresentable {
 
         // Network audio / casting
         case .netaudio: return Theme.green
+
+        // Plugins
+        case .plugin: return Theme.orange
         }
     }
 

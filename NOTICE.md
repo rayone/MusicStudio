@@ -35,7 +35,7 @@ Installed from PyPI by `uv` into `~/.MusicStudio/venv`, pinned in [`Resources/re
 
 ## Downloaded on demand (model weights)
 
-Weights are fetched from Hugging Face when you click Download in the Model Manager. `catalog.json` records Apache-2.0 for all bundled catalog entries, but **the model card on Hugging Face is authoritative**. Review it before using generated audio commercially.
+Weights are fetched from Hugging Face when you click Download in the Model Manager. Each engine's `plugin.json` records that engine's license (`license.name`) for the models in `engine.variants`, but **the model card on Hugging Face is authoritative**. Review it before using generated audio commercially.
 
 | Model | Hugging Face repo |
 |---|---|

@@ -55,11 +55,11 @@ Fix:
 - Re-download the release zip, or rebuild with `./build.command`, which copies `bin/uv` into the bundle.
 - Or install uv yourself so it is on `PATH` (`brew install uv`), or place a `uv` binary at `~/.MusicStudio/bin/uv`, then click **Start Setup** again.
 
-### `Failed to create Python 3.12 virtualenv with uv: ...`
+### `Failed to create Python 3.14.7 virtualenv with uv: ...`
 
-Cause: `uv venv ~/.MusicStudio/venv --python 3.12` did not produce `venv/bin/python3`. Common reasons:
+Cause: `uv venv ~/.MusicStudio/venv --python 3.14.7` did not produce `venv/bin/python3`. Common reasons:
 
-- No Python 3.12 on the machine and no network, so uv cannot download its managed Python.
+- No Python 3.14.7 on the machine and no network, so uv cannot download its managed Python.
 - A corporate proxy or firewall blocking uv's Python download.
 - A half-created `~/.MusicStudio/venv` from an earlier attempt.
 
@@ -77,7 +77,7 @@ Fix: read the text after the colon; it is uv's own output. Then:
 To test the step by hand:
 
 ```bash
-"$APP/bin/uv" venv ~/.MusicStudio/venv --python 3.12
+"$APP/bin/uv" venv ~/.MusicStudio/venv --python 3.14.7
 ```
 
 ### `Installing Python dependencies failed ...` or `Installing the YuE2 engine failed ...`
@@ -319,14 +319,13 @@ Settings > API has the URL, token, enable toggle, and Test Connection.
 
 Results reported back after generation are best-effort. If the server is unreachable, the worker logs `Songwriter report deferred` and retries up to 20 pending reports the next time the worker starts. The track is unaffected.
 
-## AI Search returns nothing or seems to ignore my query
+## Search shows no related presets
 
-Causes:
+Word matches always work. Related presets come from a separate embedding search. Causes when they are missing:
 
-- Queries shorter than 3 characters always use Text Match.
-- The first AI Search downloads the embedding model `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ` from Hugging Face. Offline, it fails.
-- If the search process fails or returns no rows, the library falls back to Text Match without a message. Results then look like a plain keyword filter, and a query with no literal matches shows nothing.
-- The search index is fixed at build time. Presets you create yourself are found by Text Match only.
+- Searches shorter than 3 characters show word matches only.
+- The first search downloads the embedding model `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ` from Hugging Face. Offline, it fails. The console then shows "Related-preset search unavailable; showing word matches only".
+- The embedding index is fixed at build time. Presets you create yourself only appear as word matches.
 
 Fix: go online for the first search, then check whether search works on its own:
 

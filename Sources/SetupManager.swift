@@ -40,6 +40,42 @@ public final class SetupManager: ObservableObject {
         defaultHomeDirectory.appendingPathComponent("venv/bin/python3")
     }
 
+    /// Where music engines are installed, each in its own Python environment.
+    public static var enginesDirectory: URL {
+        defaultHomeDirectory.appendingPathComponent("engines", isDirectory: true)
+    }
+
+    /// Music engines shipped with this build (Resources/engines).
+    nonisolated static var bundledEnginesURL: URL {
+        (Bundle.main.resourceURL ?? URL(fileURLWithPath: "Resources")).appendingPathComponent("engines", isDirectory: true)
+    }
+
+    /// True when every bundled engine is installed at its bundled version.
+    static var enginesInstalled: Bool {
+        EngineInstaller.missing(bundleEngines: bundledEnginesURL, enginesDir: enginesDirectory).isEmpty
+    }
+
+    /// Python for the app's own environment. Plugins and engines declare their own.
+    public static let pythonVersion = "3.14.7"
+
+    /// `version_info` from the environment's pyvenv.cfg, or nil when there is none.
+    static func installedPythonVersion() -> String? {
+        let cfg = defaultHomeDirectory.appendingPathComponent("venv/pyvenv.cfg")
+        guard let text = try? String(contentsOf: cfg, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, parts[0] == "version_info" { return parts[1] }
+        }
+        return nil
+    }
+
+    /// True when the environment was built for the pinned major.minor Python.
+    static var environmentMatchesPython: Bool {
+        guard let installed = installedPythonVersion() else { return false }
+        let want = pythonVersion.split(separator: ".").prefix(2).joined(separator: ".")
+        return installed == want || installed.hasPrefix(want + ".")
+    }
+
     public init() {
         let savedOut = UserDefaults.standard.string(forKey: "outputDirectory")
         self.outputDirectory = (savedOut?.isEmpty ?? true) ? Self.defaultOutputDirectory.path : savedOut!
@@ -49,8 +85,7 @@ public final class SetupManager: ObservableObject {
 
         self.hfToken = UserDefaults.standard.string(forKey: "hfToken") ?? ""
 
-        let recMiniMax = ModelCatalog.recommendedModel(for: .minimax_music3, profile: profile)?.id
-        self.selectedModelId = recMiniMax ?? "minimax_music3:MiniMax-Music3-mxfp8"
+        self.selectedModelId = ModelCatalog.defaultModelId
 
         self.checkStatus()
     }
@@ -63,9 +98,15 @@ public final class SetupManager: ObservableObject {
         let pythonExists = fm.fileExists(atPath: pythonPath)
         let dbExists = fm.fileExists(atPath: dbPath)
 
-        if pythonExists && dbExists {
+        if pythonExists && dbExists && Self.environmentMatchesPython && Self.enginesInstalled {
             self.state = .ready
             self.statusMessage = "Environment ready."
+        } else if pythonExists && dbExists && !Self.environmentMatchesPython {
+            self.state = .needsSetup
+            self.statusMessage = "One-time update: rebuilding the Python environment on Python \(Self.pythonVersion)."
+        } else if pythonExists && dbExists {
+            self.state = .needsSetup
+            self.statusMessage = "One-time update: installing the music engines, each in its own Python environment."
         } else {
             self.state = .needsSetup
             self.statusMessage = "First-time setup required."
@@ -117,7 +158,7 @@ public final class SetupManager: ObservableObject {
         let fm = FileManager.default
         let home = Self.defaultHomeDirectory
         let binDir = home.appendingPathComponent("bin")
-        let enginesDir = home.appendingPathComponent("engines/yue2")
+        let enginesDir = Self.enginesDirectory
         let modelsDir = URL(fileURLWithPath: modelsDirectory)
         let outDir = URL(fileURLWithPath: outputDirectory)
 
@@ -196,13 +237,22 @@ public final class SetupManager: ObservableObject {
 
         // Create venv
         self.progress = 0.35
-        self.statusMessage = "Creating isolated Python 3.12 virtualenv..."
+        self.statusMessage = "Creating isolated Python \(Self.pythonVersion) virtualenv..."
         let venvPath = home.appendingPathComponent("venv").path
 
+        // An environment built for another Python is rebuilt. Only venv/ is replaced: the
+        // database, models, output and plugins are untouched, and packages come from uv's cache.
+        if fm.fileExists(atPath: venvPath), !Self.environmentMatchesPython {
+            do { try fm.removeItem(atPath: venvPath) }
+            catch {
+                self.state = .failed("Could not replace the old Python environment: \(error.localizedDescription)")
+                return
+            }
+        }
         if !fm.fileExists(atPath: Self.pythonBinURL.path) {
-            let venvOut = run(uvPath, ["venv", venvPath, "--python", "3.12"]).output
+            let venvOut = run(uvPath, ["venv", venvPath, "--python", Self.pythonVersion]).output
             if !fm.fileExists(atPath: Self.pythonBinURL.path) {
-                self.state = .failed("Failed to create Python 3.12 virtualenv with uv: \(venvOut)")
+                self.state = .failed("Failed to create Python \(Self.pythonVersion) virtualenv with uv: \(venvOut)")
                 return
             }
         }
@@ -227,20 +277,22 @@ public final class SetupManager: ObservableObject {
             return
         }
 
-        // YuE2 engine (lyra). Installed without its own deps: they are pinned in
-        // requirements.txt, and upstream's older pins would downgrade the shared stack.
-        self.progress = 0.85
-        self.statusMessage = "Installing YuE2 engine..."
-        let engineReqURL = bundleResourceURL.appendingPathComponent("engine-requirements.txt")
-        guard fm.fileExists(atPath: engineReqURL.path) else {
-            self.state = .failed("Bundled resource engine-requirements.txt not found")
-            return
-        }
-        let engineRes = run(uvPath, ["pip", "install", "--python", Self.pythonBinURL.path, "--no-deps", "-r", engineReqURL.path])
-        print("[Setup] Engine install result: \(engineRes.output)")
-        guard engineRes.status == 0 else {
-            self.state = .failed("Installing the YuE2 engine failed (check your network connection, then retry):\n\(Self.tail(engineRes.output))")
-            return
+        // Music engines (YuE2, MiniMax Music 3, ...), each in its own Python environment, so a
+        // model with other package needs can be added without touching the app's environment.
+        self.progress = 0.80
+        if !Self.enginesInstalled {
+            let bundleEngines = Self.bundledEnginesURL, uv = uvPath, python = Self.pythonVersion
+            let sdk = bundleResourceURL.appendingPathComponent("plugins/sdk/plugin_rpc.py")
+            let failure = await Task.detached {
+                EngineInstaller.installMissing(bundleEngines: bundleEngines, sdk: sdk, enginesDir: enginesDir,
+                                               uv: uv, defaultPython: python) { message in
+                    Task { @MainActor in SetupManager.shared.statusMessage = message }
+                }
+            }.value
+            if let failure {
+                self.state = .failed("Installing a music engine failed. \(failure)")
+                return
+            }
         }
 
 
@@ -265,25 +317,9 @@ public final class SetupManager: ObservableObject {
         self.state = .ready
     }
 
-    /// Runs an executable with an argument vector (no shell, so paths with spaces or
-    /// quotes are passed through intact). Returns the exit status and merged stdout/stderr.
     private func run(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {
-        let task = Process()
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-        task.executableURL = URL(fileURLWithPath: executable)
-        task.arguments = arguments
-        task.standardInput = nil
-
-        do {
-            try task.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            return (task.terminationStatus, String(data: data, encoding: .utf8) ?? "")
-        } catch {
-            return (-1, error.localizedDescription)
-        }
+        EngineProcess.run(python: executable, arguments: arguments,
+                          environment: ProcessInfo.processInfo.environment)
     }
 
     /// Last lines of a command's output, for a readable failure message.

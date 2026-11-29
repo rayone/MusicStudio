@@ -71,7 +71,7 @@ Model Selection & HuggingFace lets you pick a Primary Initial Model and paste an
 When you start setup, MusicStudio:
 
 1. Creates `~/.MusicStudio`, `~/.MusicStudio/bin`, `~/.MusicStudio/engines/yue2`, and your chosen output and models folders.
-2. Copies the bundled style catalog (`studio.db`) and the AI Search index (`embeddings.npy`, `embedding_ids.npy`) into `~/.MusicStudio`. Existing files are not overwritten.
+2. Copies the bundled style catalog (`studio.db`) and the related-preset search index (`embeddings.npy`, `embedding_ids.npy`) into `~/.MusicStudio`. Existing files are not overwritten.
 3. Finds `uv`: first the copy bundled inside the app, then `~/.MusicStudio/bin/uv`, then your `PATH`.
 4. Creates a Python 3.12 virtual environment at `~/.MusicStudio/venv`.
 5. Installs MLX, audio and model dependencies from the bundled `requirements.txt`.
@@ -148,7 +148,7 @@ From left to right:
 | Item | What it does |
 |---|---|
 | Create / Studio | Switch tabs (⌘1 / ⌘2). A green dot on Studio means there are new tracks you haven't viewed. |
-| Model menu | Pick the active model. Grouped by family; ★ marks recommended builds, (Ready) marks installed ones. Ends with Manage Models in Settings…. |
+| Model menu | Pick the active model. Grouped by family; the selected model is shown in green with a checkmark and is always listed, even if hidden in Settings > Models. ★ marks recommended builds, Ready marks installed ones. Ends with Manage Models in Settings…. |
 | Songwriter | Opens the Songwriter import popover. Shown only when Songwriter integration is enabled and "Show Songwriter Button in Header Bar" is on. Shows the imported song's title once linked. |
 | ETA widget | Before you queue: `ETA ~…` for the current settings, plus "Queue done …" if work is pending. While generating: current stage, percent, time left, and when the next and last jobs will finish. When paused: "Queue paused" and the remaining queue time. Can be hidden in Settings > Layout. |
 | Folder | Opens the output folder in Finder. |
@@ -168,11 +168,16 @@ Left: Generation History with the player bar. Right: the Track Inspector (metada
 
 ### Generation History and player bar
 
-Each history row shows the file name, a model badge, an ABC badge if the track has a score sidecar, a SongBench pill, duration and steps, file size, the seed and the timestamp. Row actions:
+History is a compact, horizontally scrollable TokyoNight table, including the selected-row highlight. The leading Actions column contains green play/pause, blue reload, cyan reveal and red delete icons. Title shows the actual song title with its seed underneath in the same song row, without digit grouping. Titles come from saved Songwriter queue metadata, then saved title tags or the linked preset. Missing titles show Untitled rather than a guessed filename; hover the title to see its file path. The player bar uses the same song title. The remaining columns are Model, Eval, Score, Duration, Size and Created; there are no separate ABC, Steps or Seed columns. Click a data-column header to sort; click again to reverse direction. Numeric columns sort numerically. Sorting survives history refreshes, and next/previous playback follows the displayed order.
+
+**Eval** shows the SongBench overall score as a plain number, for example `6.6` (see [section 12](#12-songbench-evaluation)).
+
+**Score** is your own score for the track, separate from the Eval score. Click a Score cell and it becomes an input box; type a number from **0.0 to 10.0** with at most one decimal, for example `5.4`, and press Return or click away to save. Escape cancels, a blank box clears your score, and an empty cell shows `—`. Invalid input is never saved: Return keeps the box open, and clicking away restores the saved value. For an MP3 the score is also saved into the file as a standard ID3 rating (`POPM`, email `MusicStudio`), so players that read ID3 ratings see it, usually rounded to their own stars; other apps' ratings, the play counter, cover art, SongBench tags and the audio are left as they are. Other formats keep the score in the library only. If the file cannot be written (for example it is read-only or missing), the score is not saved and the status bar says why.
+
+Row actions:
 
 - Play / pause.
 - Click the seed to lock it in the Create tab and copy it to the clipboard.
-- ABC badge: loads the generated score into the ABC editor.
 - Reload (↺): restores model, caption, lyrics, duration, steps, guidance, format, seed (locked) and ABC score into the Create tab.
 - Folder: reveals the file in Finder.
 - Trash: deletes the track after confirmation. This removes the database row, the audio file and the `.abc` sidecar. The `_raw.wav` and spectrogram cache are left in place.
@@ -194,16 +199,16 @@ Console height and whether it opens on launch are set in Settings > Layout.
 
 ## 4. Style library
 
-The Style & Preset Library holds the bundled style presets plus any you create. The header shows "N of M presets" for the current filter.
+The Style & Preset Library holds the bundled style presets plus any you create. The header shows "N of M presets" for the current search and filters, plus the number of related presets.
 
-### Search modes
+### Search
 
-The button at the right of the search field switches modes:
+There is one search field. Type words or describe a sound, for example "dark trance" or "sad piano ballad". Results update as you type and come in two groups:
 
-- AI Search (default): semantic search with the `Qwen3-Embedding-0.6B-4bit-DWQ` embedding model against a precomputed index. Type a description like "sad piano ballad" or "dark cyberpunk synth". Search runs as you type once the query has at least 3 characters, or when you press Return. Results take a moment because the embedding model runs locally.
-- Text Match: exact multi-term keyword search over title, genre, subgenre, mood and instruments. Results update as you type.
+1. **Matches** contain every word you typed, each as the start of a word ("synth" also finds "synthwave"; filler words such as "the" or "with" are ignored). They are ranked by where the words appear: presets with all the words in the title first, then words in the style (genre, subgenre, moods, instruments, tags, vocal, key, BPM), then words only in the description. Titles containing your words as a phrase rank highest.
+2. **Related** presets follow under a "Related" heading. They have a similar style or mood by meaning, using the on-device `Qwen3-Embedding-0.6B-4bit-DWQ` model, even when they don't contain your words. They appear about a second after you stop typing, for searches of 3 or more characters. If no preset contains every word (for example a misspelling), only related presets are shown.
 
-The x button clears the query.
+While searching, results are in **Best match** order. Click TITLE, GENRE or BPM to sort by that column instead; click **Best match** to go back. The x button clears the search and lists every preset by title.
 
 ### Filters
 
@@ -222,7 +227,7 @@ Reset All clears every filter.
 
 ### Keyword chips
 
-Active keyword tags appear as chips above the table. Click a chip's x to remove one or Clear Tags to remove all. The table refilters as chips change.
+Active keyword tags appear as chips above the table. Every chip's words must appear in a preset, matched the same way as the search. Click a chip's x to remove one or Clear Tags to remove all. The table refilters as chips change.
 
 ### Presets table
 
@@ -279,12 +284,9 @@ Put each tag on its own line, followed by that section's lines. The footer shows
 
 ### Instrumental
 
-The Instrumental toggle in Generation Parameters collapses the Lyrics editor and shows "Instrumental — lyrics disabled". It also adjusts the input:
+The Instrumental toggle in Generation Parameters collapses the Lyrics editor and shows "Instrumental — lyrics disabled". Your lyrics and caption are not changed: they stay in the editor and come back when you turn it off. While it is on, a queued take sends the engine's instrumental tag as its lyrics (`[instrumental]` for MiniMax, `[Instrumental]` for YuE2) instead of your lyrics.
 
-- MiniMax: lyrics become `[instrumental]`.
-- YuE2: `, instrumental, no vocals` is appended to the tagline. If lyrics are empty, the engine sends `[Instrumental]` as the lyrics.
-
-Turning it off clears `[instrumental]` from the lyrics. Clicking a tag button while instrumental is on also turns it off.
+Clicking a tag button while instrumental is on turns it off and keeps your lyrics. A Songwriter song marked instrumental is queued the same way.
 
 ### Token budget and auto-trim (MiniMax)
 
@@ -327,7 +329,7 @@ Editor buttons:
 
 ### Loading a generated score
 
-When YuE2 writes a score, it is saved next to the audio as `<name>.abc` and the history row shows an ABC badge. Click the badge to load the score into the editor, or use Reload to bring back the whole setup. Editing a generated score and re-queueing it is the simplest way to change a melody while keeping the arrangement.
+When YuE2 writes a score, it is saved next to the audio as `<name>.abc`. Use the history row's Reload action to restore that score and the rest of the setup. Editing a generated score and re-queueing it is the simplest way to change a melody while keeping the arrangement.
 
 ---
 
@@ -335,12 +337,11 @@ When YuE2 writes a score, it is saved next to the audio as `<name>.abc` and the 
 
 | Parameter | Range | Default | What it affects |
 |---|---|---|---|
-| Duration | 10 to 360 s, step 5. Presets 30, 60, 90, 120, 180, 240 s | from Settings > Defaults (factory 180 s) | Target length. Longer songs take proportionally longer. |
-| Steps (DiT Flow), MiniMax | 1 to 30. Presets 10, 20, 25, 30 | 30 | Flow-matching refinement steps. Fewer is faster with less detail. |
-| Steps (NAR Midpoint), YuE2 | 8 to 64, step 4. Presets 16, 24, 32, 48, 64 | 32 | Non-autoregressive refinement steps on the audio tokens. More steps cost more time. |
-| Guidance (DiT CFG), MiniMax | 1.0 to 3.0, step 0.05. Presets 1.2, 1.5, 1.7, 2.0, 2.5 | 1.7 | How strictly audio follows the prompt. Higher is more literal and can sound harsher. |
-| CFG Scale, YuE2 | 1.0 to 3.0, step 0.05. Presets 1.0, 1.05, 1.2, 1.5, 2.0 | 1.0 | Same idea for YuE2. 1.0 is the model's native setting. |
-| CoT Mode, YuE2 | Full, Melody Only, Off | Full | See [section 7](#7-cot-mode-and-abc-scores-yue2). |
+| Steps | A slider in steps of 2 (MiniMax 2 to 30, YuE2 8 to 64), with the engine's presets marked on the track as Draft, Default and, where offered, Quality. Click a label to apply that preset. The header shows the preset name when the slider sits on one, and the step count. | Default | Draft is the engine's fastest settings that still give an audible test take (MiniMax 2 steps; YuE2 8 steps with planning off). Default is the model's own settings (MiniMax 30; YuE2 32). Quality, where offered, is the best setting within Draft time plus Default time (YuE2 64). Timings are in each engine's README under `Resources/engines/`. |
+| Duration | the engine's range (MiniMax 10 to 360 s), step 5 | from Settings > Defaults (factory 180 s) | The maximum length; songs usually come out shorter. Shown only for engines that take a length: YuE2 ends the song itself, at up to about 6 minutes. |
+| Guidance, MiniMax | 1.0 to 3.0, step 0.05 | 1.7 | How strictly audio follows the prompt. Higher is more literal and can sound harsher. |
+| CFG scale, YuE2 | 1.0 to 3.0, step 0.05 | 1.0 | Same idea for YuE2. 1.0 is the model's native setting. |
+| Planning, YuE2 | Full, Melody Only, Off | Full | See [section 7](#7-cot-mode-and-abc-scores-yue2). |
 | Seed | Random, or a locked integer | Random | Starting noise. The same seed and settings reproduce the same track. |
 | Format | WAV, MP3, M4A, FLAC | from Settings (factory MP3) | Delivered file format. See [section 10](#10-output-files). |
 | Batch | 1x to 8x | from Settings (factory 1) | How many jobs one Queue click creates. |
@@ -384,9 +385,10 @@ The pre-click ETA starts from a formula per model and quantization: model load t
 
 Files go to the output folder (default `~/.MusicStudio/output`).
 
-- Songs imported from Songwriter: `[Title]_[YYYYMMDD_HHMMSS].<ext>`. The title is cleaned by removing `/ \ : * ? " < > |` and control characters, collapsing spaces, and capping at 80 characters.
-- Everything else: `song_[YYYYMMDD_HHMMSS].<ext>`.
-- If a name already exists, `_02`, `_03` and so on are appended.
+- Audio files use `[Song Title].[Take Number].<ext>`, for example `Snowbear 3.0.1.mp3` and `Snowbear 3.0.2.mp3`. Takes are numbered independently for each song title, starting at 1.
+- The saved song title supplies the name; missing titles use `Untitled`. Filename-unsafe characters become spaces, whitespace is collapsed, and titles are capped at 80 characters.
+- ABC scores, raw WAVs and spectrogram caches follow the same stem. Existing files are never overwritten; reserved or occupied take numbers are skipped, so gaps are possible.
+- To rename an older library, close the app and stop the worker, then preview `studio.py rename-outputs` and apply with `--apply`. The command preserves audio bytes and updates history, companion and queue paths; it retains a database backup and recovery manifest.
 
 ### Formats
 
@@ -416,9 +418,10 @@ Every render is normalised to −14 LUFS integrated loudness (ITU-R BS.1770) wit
 
 Tags are written natively (ID3 for MP3, MP4 atoms for M4A, Vorbis comments for FLAC, RIFF for WAV):
 
-- Standard: Title (preset title, or `MusicStudio YYYY-MM-DD`), Artist and Album Artist (`MusicStudio`), Album (`MusicStudio Batch <id>`, or `MusicStudio Generations YYYY-MM`), Genre, Composer (model id), Comment (prompt and production tip), Lyrics, BPM, Key, Duration.
-- `GEN_*`: provenance, such as model, seed, steps, guidance and duration.
-- `TARGET_*`: what the preset intended, such as BPM and key.
+- Standard: Title (song title), Artist (model and seed, e.g. `YuE2-3B (BF16 MLX) · Seed 410631437`), Album Artist (model), Album (song title, so every take of a song groups together), Track (take number), Genre, Composer (model id), Comment (prompt and production tip), Lyrics, BPM, Key, Duration.
+- Genre: up to three values, broadest first. The closest name from the standard ID3v1 genre list (for example `Hip-Hop`, `Electronic`, `Meditative`), then the preset's or Songwriter song's genre, then its subgenre. A subgenre that names a use or scene (`Deep Sleep & Night Rest`) is left out, and influence notes are dropped (`Dark Pop with Trap influences` becomes `Dark Pop`). Genre is the genre that was requested; the audio is not analysed for genre.
+- `GEN_*`: everything needed to re-render the track: model, seed, steps, guidance, duration, YuE2 CoT mode, the exact YuE2 style string, the ABC score, plus batch and Songwriter song/revision.
+- `TARGET_*`: what was requested, such as BPM, key, genre and subgenre.
 - `DSP_*`: measured analysis, such as Camelot key, onset rate and spectral centroid.
 - `NORM_*`: loudness, such as LUFS, LRA, gain and pre/post peak.
 - `SB_*`: SongBench scores, added after evaluation.
@@ -490,7 +493,7 @@ SongBench is licensed by Tencent for academic use only. Do not use it for commer
 
 ### Running it
 
-Click the Eval pill on a history row. The pill shows Installing (with progress), Scoring, a star with the score when done, or Eval failed (hover for the reason, click to retry). Click a completed pill to see all seven scores. Only one evaluation runs at a time.
+Click Eval in a history row's Eval column. It shows Installing (with progress), Scoring, the overall score as a plain number (for example `6.6`) when done, or Eval failed (hover for the reason, click to retry). Click a completed score to see all seven dimensions. Only one evaluation runs at a time.
 
 The queue worker also tries to score each finished track automatically. Scores are stored in the database, written into the file as `SB_*` tags, and shown in the inspector.
 
@@ -522,7 +525,27 @@ In Settings > API:
 
 ### Importing a song
 
-Click Songwriter in the header. The popover lists ready songs (search by title, summary or genre; refresh with the arrow). Clicking a song:
+Click Songwriter in the header. The window loads every song from Songwriter, following its pages, so large libraries are complete. Search by title, summary, genre, key, BPM or take; refresh with the arrow.
+
+Each take has a **Status** that MusicStudio works out from its own library:
+
+| Status | Meaning |
+|---|---|
+| New | Not rendered in this library yet. |
+| Updated | Rendered before, but edited in Songwriter since; the current revision has not been rendered. |
+| Queued | Waiting in the render queue. |
+| Generated | The current revision has been rendered. |
+
+The filter chips under the search field show counts for the current search: **Not generated** (New plus Updated, the default), **Queued**, **Generated** and **All**. A song with several takes appears as one group, with the song title and a single **Queue all** button in the group header.
+
+Queue buttons queue exactly what you can see:
+
+- The header **Queue all N** queues every take the current search and filter show. Clear the search and pick **All** to queue everything.
+- A group's **Queue all N** queues that song's visible takes only.
+- A row's **Queue** queues one take; it reads **Queue again** for a take that is already generated.
+- Takes already queued are skipped, and their row button is disabled. Batches of more than 25 takes ask for confirmation first.
+
+Clicking a song:
 
 - Fills the prompt with the model-specific style (YuE2 `style`, MiniMax `caption`, falling back to the song's general caption).
 - Fills lyrics, the instrumental flag and duration.
@@ -533,7 +556,7 @@ Clear imported song (in the popover) or Clear Link (in Settings > API) unlinks i
 
 ### File naming and reporting
 
-Linked jobs are saved as `[Title]_[Timestamp]` (see [section 10](#10-output-files)). After each linked generation finishes and SongBench has run, MusicStudio posts the generation's settings (model, seed, duration, steps, guidance, CoT mode, format, elapsed time) and the SongBench result to `POST /v1/songs/{id}/generations`. No audio is uploaded. Each report has an idempotency key so retries don't create duplicates. Failed reports are retried when the worker next starts.
+Linked jobs use `[Title].[Take Number]` filenames (see [section 10](#10-output-files)). After each linked generation finishes and SongBench has run, MusicStudio posts the generation's settings (model, seed, duration, steps, guidance, CoT mode, format, elapsed time) and the SongBench result to `POST /v1/songs/{id}/generations`. No audio is uploaded. Each report has an idempotency key so retries don't create duplicates. Failed reports are retried when the worker next starts.
 
 ---
 
@@ -563,16 +586,13 @@ These apply to new sessions. Apply Defaults to Current Session copies them into 
 
 | Setting | Factory default | Range or options |
 |---|---|---|
-| Startup Default Model [`defaultModelId`] | MiniMax-Music3-mxfp8 | any catalog model |
+| Startup Default Model [`defaultModelId`] | the recommended variant of MiniMax Music 3 for this Mac's memory | any bundled model |
 | Default Audio Format [`defaultOutputFormat`] | MP3 | WAV, MP3, M4A, FLAC |
 | Instrumental Default [`defaultInstrumental`] | off | |
-| Default Duration [`defaultDuration`] | 180 s | 10 to 360 s; presets up to 300 s |
-| MiniMax Flow Steps [`defaultSteps`] | 30 | 1 to 30 |
-| Guidance Scale (CFG) [`defaultGuidance`] | 1.7 | 1.0 to 4.0 here (the Create tab slider stops at 3.0) |
-| YuE2 CoT Planning Mode [`defaultCotMode`] | Full | Full, Melody Only, Off |
+| Default Duration [`defaultDuration`] | 180 s | the default model's range; hidden when that model sets its own length (YuE2) |
 | Default Batch Count [`defaultBatchCount`] | 1 | 1, 2 or 4 tracks |
 
-Choosing a model in the header still applies that family's steps and guidance (section 8).
+Steps, guidance and planning have no Settings defaults: a launch, a model change and Apply Defaults all start from the selected model's Default preset (section 8).
 
 ### Layout
 
@@ -584,7 +604,7 @@ Choosing a model in the header still applies that family's steps and guidance (s
 | Console Panel Height [`layoutConsoleHeight`] | 180 pt (Compact 120, Expanded 240) |
 | Style / Prompt Editor Height [`layoutPromptEditorHeight`] | 240 pt |
 | Lyrics Editor Height [`layoutLyricsEditorHeight`] | 140 pt |
-| ABC Score Editor Height (YuE2) [`layoutAbcEditorHeight`] | 60 pt |
+| ABC Score Editor Height [`layoutAbcEditorHeight`] | 60 pt |
 
 Layout Presets set all three editor heights at once: Compact (180 / 100 / 45), Standard (240 / 140 / 60), Spacious (320 / 200 / 90). Reset Heights and Reset All Layout Preferences restore the defaults. You can also drag the editors to resize them.
 
@@ -655,7 +675,7 @@ The same model, prompt, lyrics, parameters and seed give the same result on the 
 3. Add lyrics with capitalized tags and a style tagline.
 4. Queue. The score is saved with the job and the generated `.abc` sidecar keeps the plan used.
 
-To iterate, click the ABC badge on the result, edit the score, and queue again.
+To iterate, click Reload on the result, edit the ABC score, and queue again.
 
 ### Batch variations
 
@@ -663,7 +683,7 @@ To iterate, click the ABC badge on the result, edit the score, and queue again.
 - Reproducible set: lock the seed, then batch. Track 1 uses your seed; the rest use derived seeds, so you can regenerate the same set later.
 - Parameter sweep: lock the seed, queue once, change one parameter (for example guidance 1.5, then 2.0), queue again. Jobs run in order.
 
-Each batch is tagged as its own album (`MusicStudio Batch <id>`), so music players group the takes together.
+Every take of a song is tagged with the song title as its album and the take number as its track, so music players group the takes together. To fix files tagged by older builds (Artist `MusicStudio`), run `studio.py retag`.
 
 ### Move output or models to an external drive
 
@@ -696,7 +716,7 @@ Before every schema upgrade the engine saves `~/.MusicStudio/backups/studio-v<ve
 |---|---|
 | `~/.MusicStudio/venv/` | Python 3.12 environment for the engine |
 | `~/.MusicStudio/studio.db` | Database |
-| `~/.MusicStudio/embeddings.npy`, `embedding_ids.npy` | AI Search index |
+| `~/.MusicStudio/embeddings.npy`, `embedding_ids.npy` | Related-preset search index |
 | `~/.MusicStudio/output/` | Rendered audio (configurable) |
 | `~/.MusicStudio/models/` | Model weights and SongBench checkpoints (configurable) |
 | `~/.MusicStudio/engines/yue2/` | YuE2 engine staging |

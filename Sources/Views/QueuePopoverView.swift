@@ -127,7 +127,7 @@ public struct QueuePopoverView: View {
                                             .font(Theme.mono)
                                             .foregroundColor(isFailed ? Theme.red : (isRunning ? Theme.green : Theme.comment))
                                             .frame(width: 90, alignment: .trailing)
-                                        Text("\(Int(job.duration))s • \(job.steps)st")
+                                        Text("\(StudioViewModel.setsOwnLength(job.modelId) ? "auto" : "\(Int(job.duration))s") • \(job.steps)st")
                                             .font(.system(size: 9, design: .monospaced))
                                             .foregroundColor(Theme.comment)
                                     }

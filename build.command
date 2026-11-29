@@ -7,7 +7,7 @@
 #
 # This compiles the SwiftUI app and assembles MusicStudio.app. The bundle ships a
 # pinned `uv` binary (bin/uv, uv 0.12.9 arm64) plus the Python engine and seed catalog.
-# On first launch the app uses that uv to create a Python 3.12 venv, `uv pip install`
+# On first launch the app uses that uv to create a Python 3.14.7 venv, `uv pip install`
 # the deps in Resources/requirements.txt, and download model weights from HuggingFace
 # via the Model Manager. First launch therefore requires network access.
 #
@@ -76,8 +76,12 @@ echo -e "${BLUE}==> Compiling MusicStudio ${VERSION} (build ${BUILD}, rev ${SCM_
 # Find all Swift source files
 SWIFT_FILES=$(find Sources -name "*.swift")
 
-# Compile with optimization
-swiftc -parse-as-library -O $SWIFT_FILES -o "$BIN_NAME"
+# Compile with optimization. A deployment target must be set: without -target, swiftc uses
+# the toolchain's newest default (it produced minos 28.0), and the app refuses to open on
+# older macOS. 14.0 is the oldest the sources compile for (SwiftUI onChange(of:initial:)).
+# Must match LSMinimumSystemVersion below.
+MIN_MACOS="14.0"
+swiftc -parse-as-library -O -target "arm64-apple-macos${MIN_MACOS}" $SWIFT_FILES -o "$BIN_NAME"
 
 # Build App Bundle structure. Remove any prior bundle first so read-only vendored
 # files (bin/uv is mode r-x) never block an overwriting copy on rebuild.
@@ -127,7 +131,7 @@ cat << EOF > "$APP_NAME/Contents/Info.plist"
         <true/>
     </dict>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
@@ -170,6 +174,61 @@ codesign --verify --deep --strict "$APP_NAME"
 
 echo -e "${GREEN}==> Build complete: ${APP_NAME} (v${VERSION} build ${BUILD}, rev ${SCM_REVISION})${NC}"
 
+# Every build is installed into /Applications, so the app you open is always the one just
+# built. DEPLOY=0 skips it (the release workflow sets it). A running copy is quit first and
+# reopened afterwards. A busy app (a song generating or a plugin job running) is never
+# quit: the build is kept in the repo folder and the script exits non-zero.
+if [ "${DEPLOY:-1}" -ne 1 ]; then
+    echo -e "${BLUE}==> DEPLOY=${DEPLOY}: not installed into /Applications${NC}"
+fi
+if [ "${DEPLOY:-1}" -eq 1 ]; then
+    DEST="/Applications/${APP_NAME}"
+    BUSY_DB="${MUSICSTUDIO_HOME:-$HOME/.MusicStudio}/studio.db"
+    RUNNING_JOBS=0
+    if [ -f "$BUSY_DB" ] && command -v sqlite3 >/dev/null; then
+        RUNNING_JOBS=$(sqlite3 "$BUSY_DB" "SELECT count(*) FROM jobs WHERE status='running'" 2>/dev/null || echo 0)
+    fi
+    if pgrep -f "studio.py.*worker" >/dev/null || pgrep -f "src/plugin.py serve" >/dev/null || [ "${RUNNING_JOBS:-0}" -gt 0 ]; then
+        echo -e "${RED}==> MusicStudio is busy (a song or plugin job is running); build not deployed. ${APP_NAME} in this folder is up to date.${NC}"
+        exit 1
+    fi
+    WAS_RUNNING=0
+    if pgrep -f "${DEST}/Contents/MacOS/" >/dev/null; then
+        WAS_RUNNING=1
+        echo -e "${BLUE}==> Quitting the running copy in /Applications...${NC}"
+        osascript -e "tell application \"${DEST}\" to quit" >/dev/null 2>&1 || true
+        for _ in $(seq 1 40); do
+            pgrep -f "${DEST}/Contents/MacOS/" >/dev/null || break
+            sleep 0.5
+        done
+        if pgrep -f "${DEST}/Contents/MacOS/" >/dev/null; then
+            echo -e "${RED}==> MusicStudio did not quit; ${DEST} was not replaced.${NC}"
+            exit 1
+        fi
+    fi
+    STAGED="/Applications/.${APP_NAME}.deploying"
+    BACKUP_DIR="${MUSICSTUDIO_HOME:-$HOME/.MusicStudio}/app-backup"
+    rm -rf "$STAGED"
+    ditto "$APP_NAME" "$STAGED"
+    # Keep exactly one previous copy, overwritten by each deploy, so a failed move never
+    # leaves /Applications empty and old builds do not pile up.
+    mkdir -p "$BACKUP_DIR"
+    if [ -d "$DEST" ]; then
+        rm -rf "$BACKUP_DIR/${APP_NAME}"
+        mv "$DEST" "$BACKUP_DIR/${APP_NAME}"
+    fi
+    if ! mv "$STAGED" "$DEST"; then
+        [ -d "$BACKUP_DIR/${APP_NAME}" ] && mv "$BACKUP_DIR/${APP_NAME}" "$DEST"
+        echo -e "${RED}==> Could not install into /Applications; the previous copy was put back.${NC}"
+        exit 1
+    fi
+    codesign --verify --deep --strict "$DEST"
+    echo -e "${GREEN}==> Deployed: ${DEST} (v${VERSION} build ${BUILD})${NC}"
+    if [ "$WAS_RUNNING" -eq 1 ]; then
+        open "$DEST"
+    fi
+fi
+
 if [ "$RELEASE" -eq 1 ]; then
     mkdir -p dist
     DMG="dist/MusicStudio-${VERSION}.dmg"
@@ -199,5 +258,5 @@ if [ "$RELEASE" -eq 1 ]; then
     cat "dist/MusicStudio-${VERSION}.dmg.sha256"
 fi
 
-echo -e "${BLUE}    Run it: open ${APP_NAME}   (or double-click run.command)${NC}"
+echo -e "${BLUE}    Run it: open /Applications/${APP_NAME}${NC}"
 echo -e "${BLUE}    First launch downloads Python deps and models (network required).${NC}"

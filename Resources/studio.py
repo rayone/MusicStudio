@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-MusicStudio Engine — Unified Python runtime for Apple Silicon MLX models.
-Supports:
-  - MiniMax Music 3 (mlx-audio)
-  - YuE2-3B (pure MLX AR/NAR Mixture-of-Transformers)
+MusicStudio worker. Each music engine is a plugin under engines/<id>/
+(see docs/ENGINE_PLUGINS.md): this script seeds models from those manifests,
+runs jobs, and handles the audio after an engine writes the WAV.
 
 CLI:
     python3 studio.py init                     initialize/verify database & models
     python3 studio.py models                   list models and availability
-    python3 studio.py generate                 generate track with MiniMax or YuE2
+    python3 studio.py generate                 generate a track with a bundled engine
     python3 studio.py worker                   drain SQLite job queue
     python3 studio.py convert IN FMT           convert audio between formats
     python3 studio.py stats                    show database stats
@@ -18,25 +17,46 @@ CLI:
 from __future__ import annotations
 
 import argparse
-from collections import deque
+import contextlib
 from collections.abc import Callable
+import itertools
 from typing import Any
 import json
 import math
 import os
 import re
 import secrets
+import fcntl
 import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 import wave
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+# Imports below would otherwise write __pycache__ into the signed app bundle's
+# Contents/Resources and invalidate its code signature. An explicit
+# PYTHONPYCACHEPREFIX still wins.
+if sys.pycache_prefix is None:
+    sys.pycache_prefix = str(
+        Path(os.environ.get("MUSICSTUDIO_HOME", Path.home() / ".MusicStudio")).expanduser() / "pycache"
+    )
+
+from output_naming import (
+    GENERATION_ROWS_SQL,
+    allocate_output_path,
+    recover_rename_journals,
+    rename_library_outputs,
+    resolve_generation_title,
+)
+from genre_tags import catalog_spellings, genre_from_caption, id3_genres
+from engine_runner import bundled_engines, engine_problem, run_engine
+from user_rating import validate_score, write_rating
 
 # Paths & Directories
 STUDIO_DIR = Path(__file__).parent.resolve()
@@ -45,6 +65,8 @@ DB_PATH = Path(os.environ.get("MUSICSTUDIO_DB", DEFAULT_HOME / "studio.db")).res
 OUTPUT_DIR = Path(os.environ.get("MUSICSTUDIO_OUTPUT_DIR", DEFAULT_HOME / "output")).resolve()
 MODELS_DIR = Path(os.environ.get("MUSICSTUDIO_MODELS_DIR", DEFAULT_HOME / "models")).resolve()
 ENGINES_DIR = Path(os.environ.get("MUSICSTUDIO_ENGINES_DIR", DEFAULT_HOME / "engines")).resolve()
+# Music engines ship as source here and are installed by setup into ENGINES_DIR/<id>/<version>.
+ENGINE_BUNDLE_DIR = STUDIO_DIR / "engines"
 
 EMBEDDINGS_FILE = DEFAULT_HOME / "embeddings.npy"
 if not EMBEDDINGS_FILE.exists():
@@ -71,7 +93,7 @@ EMBEDDING_MODEL_ID = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
 #    leaving a half-migrated database.
 # ===========================================================================
 
-CURRENT_SCHEMA_VERSION = 10
+CURRENT_SCHEMA_VERSION = 16
 BACKUPS_DIR = DEFAULT_HOME / "backups"
 
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
@@ -183,6 +205,87 @@ def build_fts_index(con: sqlite3.Connection) -> None:
         ) kw ON kw.pid = p.id
     """)
     con.executescript(FTS_SYNC_TRIGGERS_SQL)
+
+@register_migration(15)
+def migration_v15_to_v16(con: sqlite3.Connection) -> None:
+    """The listener's rating takes 0.1 steps (0.0-10.0): `user_rating` becomes REAL. Values
+    already stored keep their value."""
+    con.execute(
+        "ALTER TABLE generations ADD COLUMN user_rating_v16 REAL "
+        "CHECK(user_rating_v16 IS NULL OR user_rating_v16 BETWEEN 0 AND 10)"
+    )
+    con.execute("UPDATE generations SET user_rating_v16 = round(user_rating, 1)")
+    con.execute("ALTER TABLE generations DROP COLUMN user_rating")
+    con.execute("ALTER TABLE generations RENAME COLUMN user_rating_v16 TO user_rating")
+
+@register_migration(14)
+def migration_v14_to_v15(con: sqlite3.Connection) -> None:
+    """The decimal user score becomes the listener's 0-10 rating, written into MP3s as an
+    ID3 POPM frame (user_rating.py). Scores keep their one decimal; the old column goes."""
+    con.execute(
+        "ALTER TABLE generations ADD COLUMN user_rating REAL "
+        "CHECK(user_rating IS NULL OR user_rating BETWEEN 0 AND 10)"
+    )
+    con.execute(
+        "UPDATE generations SET user_rating = round(user_score, 1) "
+        "WHERE user_score IS NOT NULL"
+    )
+    con.execute("ALTER TABLE generations DROP COLUMN user_score")
+
+@register_migration(13)
+def migration_v13_to_v14(con: sqlite3.Connection) -> None:
+    """Add the rename commit marker table and backfill every generation title."""
+    con.execute(
+        "CREATE TABLE output_rename_commits ("
+        "journal_id TEXT PRIMARY KEY, committed_at REAL NOT NULL)"
+    )
+    cur = con.execute(GENERATION_ROWS_SQL)
+    names = [d[0] for d in cur.description]
+    for values in cur.fetchall():
+        row = dict(zip(names, values))
+        title = row.get("title")
+        if isinstance(title, str) and title.strip():
+            continue
+        con.execute(
+            "UPDATE generations SET title=? WHERE id=?",
+            (resolve_generation_title(row), row["id"]),
+        )
+
+@register_migration(12)
+def migration_v12_to_v13(con: sqlite3.Connection) -> None:
+    """Store each recording's measured audio length separately from its requested duration."""
+    con.execute(
+        "ALTER TABLE generations ADD COLUMN audio_duration REAL "
+        "CHECK(audio_duration IS NULL OR audio_duration > 0)"
+    )
+    rows = con.execute("SELECT id, output_file, analysis FROM generations").fetchall()
+    for generation_id, output_file, analysis in rows:
+        con.execute(
+            "UPDATE generations SET audio_duration=? WHERE id=?",
+            (measure_audio_seconds(output_file, analysis), generation_id),
+        )
+
+@register_migration(11)
+def migration_v11_to_v12(con: sqlite3.Connection) -> None:
+    """Persist song titles and reserve numbered audio takes without filename timestamps."""
+    con.execute("ALTER TABLE generations ADD COLUMN title TEXT")
+    con.execute(
+        "ALTER TABLE generations ADD COLUMN take_number INTEGER "
+        "CHECK(take_number IS NULL OR take_number > 0)"
+    )
+    con.execute(
+        "CREATE TABLE output_take_counters ("
+        "title_key TEXT PRIMARY KEY, "
+        "last_take INTEGER NOT NULL CHECK(last_take >= 0))"
+    )
+
+@register_migration(10)
+def migration_v10_to_v11(con: sqlite3.Connection) -> None:
+    """Persist optional decimal user scores independently of SongBench and legacy ratings."""
+    con.execute(
+        "ALTER TABLE generations ADD COLUMN user_score REAL "
+        "CHECK(user_score IS NULL OR user_score BETWEEN 0.1 AND 9.9)"
+    )
 
 @register_migration(9)
 def migration_v9_to_v10(con: sqlite3.Connection) -> None:
@@ -583,7 +686,9 @@ def backup_database(db_path: Path, version: int) -> Path:
     backups_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
     backup_file = backups_dir / f"studio-v{version}-{ts}.db"
-    shutil.copy2(db_path, backup_file)
+    with contextlib.closing(sqlite3.connect(str(db_path), timeout=10.0)) as source:
+        with contextlib.closing(sqlite3.connect(str(backup_file), timeout=10.0)) as destination:
+            source.backup(destination)
     size_mb = backup_file.stat().st_size / (1024 * 1024)
     emit("log", component="db", level="info", message="Database backed up before migration", detail=f"path={backup_file.name} size_mb={size_mb:.2f}")
 
@@ -605,7 +710,26 @@ def get_schema_version(con: sqlite3.Connection) -> int:
     return int(row[0]) if row else 0
 
 def apply_migrations(con: sqlite3.Connection, db_path: Path | None = None, target_version: int = CURRENT_SCHEMA_VERSION) -> int:
-    """Apply all pending migrations sequentially from user_version to target_version."""
+    """Apply all pending migrations sequentially from user_version to target_version.
+
+    With a db_path, an exclusive file lock serializes migrations across processes.
+    """
+    if db_path is None:
+        return _apply_migrations_unlocked(con, None, target_version)
+    with open(f"{db_path}.migrate.lock", "a") as lock_file:
+        locked = False
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            locked = True
+        except OSError as err:
+            emit("log", component="db", level="warning", message="Migration lock unavailable; continuing without it", detail=str(err))
+        try:
+            return _apply_migrations_unlocked(con, db_path, target_version)
+        finally:
+            if locked:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+def _apply_migrations_unlocked(con: sqlite3.Connection, db_path: Path | None, target_version: int) -> int:
     cur_ver = get_schema_version(con)
     emit("log", component="db", level="info", message="Checking schema version", detail=f"current={cur_ver} target={target_version}")
 
@@ -723,114 +847,113 @@ def trim_prompt_for_budget(caption: str, lyrics: str, budget: int = DEFAULT_PROM
     return caption, trimmed_lyrics, final_tokens, dropped, method
 
 # ===========================================================================
-# Honest Phase-Aware ETA Calibration (FR-008)
+# Engine manifests
+# A model is one entry in some manifest's engine.variants. Its family is that
+# manifest's engine.family. Nothing here branches on a family name.
 # ===========================================================================
 
-CALIBRATION_PROFILES = {
-    "minimax_music3:bf16": {
-        "load_sec": 2.7,
-        "ar_fps": 15.0,
-        "flow_sec_per_chunk_step": 0.44 / 30.0,
-        "vae_sec": 1.5,
-        "post_sec": 1.0,
-        "early_eos_ratio": 1.0
-    },
-    "minimax_music3:mxfp8": {
-        "load_sec": 2.2,
-        "ar_fps": 26.5,
-        "flow_sec_per_chunk_step": 0.22 / 30.0,
-        "vae_sec": 1.2,
-        "post_sec": 0.8,
-        "early_eos_ratio": 1.0
-    },
-    "minimax_music3:4bit": {
-        "load_sec": 1.8,
-        "ar_fps": 31.0,
-        "flow_sec_per_chunk_step": 0.18 / 30.0,
-        "vae_sec": 1.1,
-        "post_sec": 0.7,
-        "early_eos_ratio": 1.0
-    },
-    "yue2:bf16": {
-        "load_sec": 3.0,
-        "cot_sec": 4.0,
-        "semantic_tok_per_sec": 18.0,
-        "nar_sec_per_step": 0.75,
-        "vae_sec": 2.5,
-        "post_sec": 0.8
-    },
-    "yue2:8bit": {
-        "load_sec": 2.2,
-        "cot_sec": 3.0,
-        "semantic_tok_per_sec": 24.0,
-        "nar_sec_per_step": 0.45,
-        "vae_sec": 1.8,
-        "post_sec": 0.6
-    },
-    "yue2:4bit": {
-        "load_sec": 1.6,
-        "cot_sec": 2.5,
-        "semantic_tok_per_sec": 28.0,
-        "nar_sec_per_step": 0.35,
-        "vae_sec": 1.5,
-        "post_sec": 0.5
+def engine_manifests() -> dict[str, dict]:
+    """Bundled engine manifests, keyed by the model family each one serves."""
+    return bundled_engines(ENGINE_BUNDLE_DIR)
+
+
+def engine_for(model_id: str) -> tuple[str, dict, dict] | None:
+    """(family, manifest, variant) for a model id.
+
+    Matches a variant id exactly. Otherwise the part before ':' is the family
+    when a bundled manifest serves it, and the variant is empty.
+    """
+    ref = model_id or ""
+    manifests = engine_manifests()
+    for family, manifest in manifests.items():
+        engine = manifest.get("engine") if isinstance(manifest.get("engine"), dict) else {}
+        for variant in engine.get("variants") or []:
+            if isinstance(variant, dict) and variant.get("id") == ref:
+                return family, manifest, variant
+    family = ref.split(":", 1)[0]
+    manifest = manifests.get(family)
+    if manifest is None:
+        return None
+    return family, manifest, {}
+
+
+def _engine_block(manifest: dict) -> dict:
+    engine = manifest.get("engine")
+    return engine if isinstance(engine, dict) else {}
+
+
+def engine_controls(manifest: dict) -> dict[str, dict]:
+    """Controls the manifest declares, keyed by name."""
+    found: dict[str, dict] = {}
+    for control in _engine_block(manifest).get("controls") or []:
+        if isinstance(control, dict) and control.get("name"):
+            found[str(control["name"])] = control
+    return found
+
+
+def control_default(manifest: dict, name: str):
+    """The `default` preset's value for a control, else the control's own default."""
+    preset = (_engine_block(manifest).get("presets") or {}).get("default") or {}
+    if isinstance(preset, dict) and name in preset:
+        return preset[name]
+    return (engine_controls(manifest).get(name) or {}).get("default")
+
+
+def chosen_control(manifest: dict, name: str, given):
+    """The caller's value, or the manifest default when the caller left it unset."""
+    if given is not None:
+        return given
+    return control_default(manifest, name)
+
+
+def default_model_id() -> str:
+    """First recommended variant of the lowest-order bundled engine."""
+    ranked: list[tuple[int, str, dict]] = []
+    for manifest in engine_manifests().values():
+        engine = _engine_block(manifest)
+        if engine.get("family"):
+            ranked.append((int(engine.get("order") or 0), str(engine["family"]), engine))
+    for _, _, engine in sorted(ranked, key=lambda item: (item[0], item[1])):
+        variants = [v for v in (engine.get("variants") or []) if isinstance(v, dict) and v.get("id")]
+        picked = next((v for v in variants if v.get("recommended")), None)
+        if picked is None and variants:
+            picked = variants[0]
+        if picked:
+            return str(picked["id"])
+    raise RuntimeError("This build ships no music engine")
+
+
+def model_capabilities(manifest: dict) -> dict:
+    """Prompt style, length limit and declared supports, stored on each model row."""
+    engine = _engine_block(manifest)
+    supports = engine.get("supports") if isinstance(engine.get("supports"), dict) else {}
+    return {
+        "prompt_format": engine.get("prompt_format") or "structured",
+        "max_duration_sec": engine.get("max_duration_sec"),
+        "supports": supports,
     }
-}
 
-def calculate_phase_eta(model_id: str, duration: float, steps: int = 30, cot: str = "full") -> dict[str, float]:
-    """Compute phase-aware estimate breakdown."""
-    mid = model_id.lower()
-    fam = "yue2" if "yue2" in mid else "minimax_music3"
-    prec = "4bit" if "4bit" in mid else ("8bit" if "8bit" in mid else ("mxfp8" if "mxfp8" in mid else "bf16"))
-    key = f"{fam}:{prec}"
-    prof = CALIBRATION_PROFILES.get(key, CALIBRATION_PROFILES["minimax_music3:mxfp8"])
 
-    if fam == "minimax_music3":
-        frames = int(duration * 25.0)
-        chunks = 1 if frames <= 200 else len(range(0, frames - 100, 100))
-        effective_frames = frames * prof.get("early_eos_ratio", 1.0)
+def estimate_seconds(model_id: str, duration: float) -> float:
+    """Seconds the manifest estimates for a song of this length.
 
-        load_t = prof["load_sec"]
-        ar_t = effective_frames / prof["ar_fps"]
-        flow_t = chunks * steps * prof["flow_sec_per_chunk_step"]
-        vae_t = prof["vae_sec"]
-        post_t = prof["post_sec"]
-        total_t = load_t + ar_t + flow_t + vae_t + post_t
-
-        return {
-            "total": round(total_t, 1),
-            "load": round(load_t, 1),
-            "ar": round(ar_t, 1),
-            "flow": round(flow_t, 1),
-            "vae": round(vae_t, 1),
-            "post": round(post_t, 1),
-            "chunks": chunks,
-            "frames": frames,
-            "steps": steps,
-            "model": key
-        }
+    An engine that sets its own length (`supports.duration` false) uses
+    `estimate.typical_audio_sec`, else `max_duration_sec`.
+    """
+    found = engine_for(model_id)
+    if found is None:
+        raise ValueError(f"This build has no music engine for '{model_id}'")
+    engine = _engine_block(found[1])
+    estimate = engine.get("estimate") if isinstance(engine.get("estimate"), dict) else {}
+    rate = float(estimate.get("seconds_per_audio_second") or 0)
+    supports = engine.get("supports") if isinstance(engine.get("supports"), dict) else {}
+    if supports.get("duration") is False:
+        length = estimate.get("typical_audio_sec", engine.get("max_duration_sec"))
+        if length is None:
+            length = duration
     else:
-        tokens = int(duration * 25.0)
-        load_t = prof["load_sec"]
-        cot_t = 0.0 if cot == "off" else (prof["cot_sec"] * 0.5 if cot == "melody" else prof["cot_sec"])
-        sem_t = tokens / prof["semantic_tok_per_sec"]
-        nar_t = steps * prof["nar_sec_per_step"]
-        vae_t = prof["vae_sec"]
-        post_t = prof["post_sec"]
-        total_t = load_t + cot_t + sem_t + nar_t + vae_t + post_t
-
-        return {
-            "total": round(total_t, 1),
-            "load": round(load_t, 1),
-            "cot": round(cot_t, 1),
-            "semantic": round(sem_t, 1),
-            "nar": round(nar_t, 1),
-            "vae": round(vae_t, 1),
-            "post": round(post_t, 1),
-            "steps": steps,
-            "tokens": tokens,
-            "model": key
-        }
+        length = duration
+    return round(rate * float(length), 1)
 # ===========================================================================
 # Segment Vocabulary & Field Mapping
 # ===========================================================================
@@ -899,131 +1022,6 @@ FIELD_CAPTION_LABEL: dict[tuple[str, str], str] = {
 # Database Connection & Schema
 # ===========================================================================
 
-SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS models (
-    id                 TEXT PRIMARY KEY,
-    name               TEXT NOT NULL,
-    family             TEXT NOT NULL,
-    backend            TEXT NOT NULL,
-    weights_path       TEXT,
-    available          INTEGER NOT NULL DEFAULT 0,
-    unavailable_reason TEXT,
-    license            TEXT,
-    capabilities       TEXT NOT NULL DEFAULT '{}',
-    sort_order         INTEGER NOT NULL DEFAULT 100,
-    created_at         REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS prompts (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    slug         TEXT UNIQUE NOT NULL,
-    title        TEXT NOT NULL,
-    genre        TEXT NOT NULL DEFAULT '',
-    subgenre     TEXT NOT NULL DEFAULT '',
-    source       TEXT NOT NULL DEFAULT '',
-    format       TEXT NOT NULL DEFAULT 'structured',
-    bpm          INTEGER,
-    music_key    TEXT,
-    scale        TEXT,
-    vocal        TEXT NOT NULL DEFAULT '',
-    pro_tip      TEXT NOT NULL DEFAULT '',
-    created_at   REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS prompt_segments (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    prompt_id  INTEGER NOT NULL REFERENCES prompts(id) ON DELETE CASCADE,
-    section    TEXT NOT NULL,
-    field      TEXT NOT NULL,
-    ordinal    INTEGER NOT NULL DEFAULT 0,
-    content    TEXT NOT NULL,
-    enabled    INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS keywords (
-    id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    term  TEXT UNIQUE NOT NULL,
-    kind  TEXT NOT NULL DEFAULT 'keyword',
-    uses  INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS prompt_keywords (
-    prompt_id   INTEGER NOT NULL REFERENCES prompts(id) ON DELETE CASCADE,
-    keyword_id  INTEGER NOT NULL REFERENCES keywords(id) ON DELETE CASCADE,
-    PRIMARY KEY (prompt_id, keyword_id)
-);
-
-CREATE TABLE IF NOT EXISTS jobs (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch_id    TEXT NOT NULL,
-    model_id    TEXT NOT NULL REFERENCES models(id),
-    prompt_id   INTEGER REFERENCES prompts(id),
-    caption     TEXT NOT NULL,
-    lyrics      TEXT,
-    seed        INTEGER,
-    params      TEXT NOT NULL DEFAULT '{}',
-    status      TEXT NOT NULL DEFAULT 'queued',
-    position    INTEGER NOT NULL DEFAULT 0,
-    progress    REAL NOT NULL DEFAULT 0.0,
-    output_file TEXT,
-    error       TEXT,
-    created_at  REAL NOT NULL,
-    started_at  REAL,
-    finished_at REAL
-);
-
-CREATE TABLE IF NOT EXISTS generations (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id       INTEGER REFERENCES jobs(id),
-    prompt_id    INTEGER REFERENCES prompts(id),
-    model_id     TEXT NOT NULL REFERENCES models(id),
-    caption      TEXT NOT NULL,
-    lyrics       TEXT,
-    seed         INTEGER NOT NULL,
-    duration     REAL NOT NULL,
-    steps        INTEGER NOT NULL,
-    format       TEXT NOT NULL,
-    output_file  TEXT NOT NULL,
-    sidecar_file TEXT,
-    size_mb      REAL NOT NULL DEFAULT 0.0,
-    elapsed_sec  REAL NOT NULL DEFAULT 0.0,
-    songwriter_id TEXT,
-    songwriter_revision INTEGER,
-    songwriter_generation_uuid TEXT,
-    songwriter_remote_generation_id TEXT,
-    songwriter_report_status TEXT CHECK(songwriter_report_status IN ('pending','completed','failed')),
-    songwriter_report_error TEXT,
-    analysis     TEXT,
-    analyzed_at  REAL,
-    created_at   REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_generations_songwriter_report
-    ON generations(songwriter_report_status, created_at);
-
-CREATE TABLE IF NOT EXISTS songbench_evaluations (
-    generation_id INTEGER PRIMARY KEY REFERENCES generations(id) ON DELETE CASCADE,
-    status TEXT NOT NULL CHECK(status IN ('installing','evaluating','completed','failed')),
-    melody REAL,
-    arrangement REAL,
-    musicality REAL,
-    vocal REAL,
-    instrumental REAL,
-    mixing REAL,
-    structure REAL,
-    overall REAL,
-    device TEXT,
-    evaluator_version TEXT NOT NULL DEFAULT 'songbench-mlx-bf16-v1',
-    elapsed_sec REAL NOT NULL DEFAULT 0.0,
-    error TEXT,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_songbench_status ON songbench_evaluations(status);
-"""
-
 def connect(path: Path | str | None = None) -> sqlite3.Connection:
     target = Path(path) if path else DB_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1069,165 +1067,59 @@ def find_weights_path(weights_rel: str) -> Path | None:
                 return cand3
     return None
 
-def yue2_engine_available() -> bool:
-    """True when the bundled YuE2 engine (lyra.cli) is importable in this venv.
-
-    Uses find_spec so a leftover PEP 420 namespace directory (e.g. only
-    ``lyra/licenses`` on disk after a broken install) is not mistaken for a
-    working engine. A bare ``import lyra`` would succeed in that case while
-    ``import lyra.cli`` fails at generation time.
-    """
-    import importlib.util
-    try:
-        return importlib.util.find_spec("lyra.cli") is not None
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return False
-
-
-def find_vae_path() -> Path | None:
-    """Locate VAE directory for mlx-yue."""
-    candidates = [
-        MODELS_DIR / "m-a-p" / "YuE2-Vae",
-        MODELS_DIR / "YuE2-Vae",
-    ]
-    for root in FALLBACK_MODELS_ROOTS:
-        candidates.append(root / "m-a-p" / "YuE2-Vae")
-        candidates.append(root / "YuE2-Vae")
-    hf_cache = Path.home() / ".cache/huggingface/hub/models--m-a-p--YuE2-Vae/snapshots"
-    if hf_cache.exists():
-        candidates.extend(snap for snap in hf_cache.iterdir() if snap.is_dir())
-    for c in candidates:
-        if (c / "config.json").exists() and ((c / "model.safetensors").exists() or (c / "vae.safetensors").exists()):
-            return c
-    return None
-
-def find_yue2_engine_script() -> Path | None:
-    """Locate YuE2 generate.py script."""
-    candidates = [
-        ENGINES_DIR / "yue2" / "generate.py",
-        STUDIO_DIR / "engines" / "yue2" / "generate.py",
-        Path.home() / "Library/Application Support/YuE2Mac/Scripts/generate.py",
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return None
-def prepare_yue2_conversion(model_path: Path) -> None:
-    """Reconcile optional precision entries with the converted files on disk.
-
-    Lyra validates the whole shared conversion directory before loading one precision.
-    A stale optional precision record must not prevent an intact BF16 model from running.
-    """
-    model_path = Path(model_path).resolve()
-    manifest_path = model_path / "conversion.json"
-    if not manifest_path.is_file():
-        return
-    for metadata_file in model_path.rglob(".DS_Store"):
-        metadata_file.unlink(missing_ok=True)
-    manifest = json.loads(manifest_path.read_text("utf-8"))
-    precisions = manifest.get("precisions")
-    files = manifest.get("files")
-    if not isinstance(precisions, dict) or not isinstance(files, dict):
-        raise ValueError("YuE2 conversion manifest is malformed")
-    changed = False
-    for precision in ("8bit", "4bit"):
-        filename = f"ar-{precision}.safetensors"
-        if precision in precisions and not (model_path / filename).is_file():
-            precisions.pop(precision, None)
-            files.pop(filename, None)
-            changed = True
-    if changed:
-        temporary = manifest_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", "utf-8")
-        os.replace(temporary, manifest_path)
-
-
-def child_process_error(label: str, returncode: int, output_tail: deque[str]) -> RuntimeError:
-    detail = next(
-        (line for line in reversed(output_tail) if line.startswith(("ValueError:", "RuntimeError:", "FileNotFoundError:"))),
-        output_tail[-1] if output_tail else f"exit {returncode}",
-    )
-    return RuntimeError(f"{label} failed: {detail}"[:500])
-
 
 def seed_models(con: sqlite3.Connection) -> None:
+    """Refresh the model table from every bundled engine's `engine.variants`."""
     now = time.time()
+    for manifest in engine_manifests().values():
+        engine = _engine_block(manifest)
+        family = engine.get("family")
+        if not family:
+            continue
+        license_name = (manifest.get("license") or {}).get("name") or ""
+        caps = json.dumps(model_capabilities(manifest))
+        order = int(engine.get("order") or 0)
+        for index, variant in enumerate(engine.get("variants") or []):
+            if not isinstance(variant, dict) or not variant.get("id"):
+                continue
+            mid = variant["id"]
+            rel_path = variant.get("weights_path") or ""
+            found_path = find_weights_path(rel_path) if rel_path else None
+            available = False
+            reason = None
+            missing_engine = engine_problem(ENGINES_DIR, ENGINE_BUNDLE_DIR, family)
+            required = variant.get("required_file")
 
-    # Read catalog.json if available
-    catalog_path = STUDIO_DIR / "catalog.json"
-    catalog_models = []
-    if catalog_path.exists():
-        try:
-            data = json.loads(catalog_path.read_text("utf-8"))
-            catalog_models = data.get("models", [])
-        except Exception:
-            pass
+            if not found_path:
+                reason = f"Weights not found (checked ~/.MusicStudio/models/{rel_path})"
+            elif missing_engine:
+                reason = missing_engine
+            elif required and not (found_path / str(required)).is_file():
+                reason = f"{variant.get('name') or mid} weights are not installed ({required})"
+            else:
+                available = True
 
-    # Check MLX availability
-    have_mlx = False
-    why_mlx = None
-    try:
-        import mlx.core  # noqa: F401
-        have_mlx = True
-    except Exception as e:
-        why_mlx = f"mlx not installed: {e}"
-
-    yue2_script = find_yue2_engine_script()
-
-    for m in catalog_models:
-        mid = m["id"]
-        name = m["name"]
-        family = m["family"]
-        backend = m["backend"]
-        rel_path = m["weights_path"]
-        caps = json.dumps(m.get("capabilities", {}))
-        sort_order = m.get("sort_order", 100)
-
-        found_path = find_weights_path(rel_path)
-        yue2_prepare_error = None
-        if family == "yue2" and found_path:
-            try:
-                prepare_yue2_conversion(found_path)
-            except Exception as error:
-                yue2_prepare_error = f"YuE2 model validation failed: {error}"
-        available = False
-        reason = None
-
-        have_lyra = yue2_engine_available()
-
-        if not found_path:
-            reason = f"Weights not found (checked ~/.MusicStudio/models/{rel_path})"
-        elif not have_mlx:
-            reason = why_mlx
-        elif family == "yue2" and yue2_prepare_error:
-            reason = yue2_prepare_error
-        elif family == "yue2" and not have_lyra and not yue2_script:
-            reason = "YuE2 engine (mlx-yue) not installed in venv"
-        elif family == "yue2" and not (found_path / f"ar-{m.get('quantization', 'bf16')}.safetensors").is_file():
-            reason = f"YuE2 {m.get('quantization', 'bf16')} weights are not installed"
-        else:
-            available = True
-
-        actual_path_str = str(found_path.resolve()) if found_path else rel_path
-
-        con.execute(
-            """INSERT INTO models (id, name, family, backend, weights_path,
-                                   available, unavailable_reason, license,
-                                   capabilities, sort_order, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET
-                   name=excluded.name,
-                   family=excluded.family,
-                   backend=excluded.backend,
-                   weights_path=excluded.weights_path,
-                   available=excluded.available,
-                   unavailable_reason=excluded.unavailable_reason,
-                   capabilities=excluded.capabilities,
-                   sort_order=excluded.sort_order;
-            """,
-            (mid, name, family, backend, actual_path_str, int(available), reason,
-             m.get("license", "Apache-2.0"), caps, sort_order, now)
-        )
+            actual_path_str = str(found_path.resolve()) if found_path else rel_path
+            con.execute(
+                """INSERT INTO models (id, name, family, backend, weights_path,
+                                       available, unavailable_reason, license,
+                                       capabilities, sort_order, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       name=excluded.name,
+                       family=excluded.family,
+                       backend=excluded.backend,
+                       weights_path=excluded.weights_path,
+                       available=excluded.available,
+                       unavailable_reason=excluded.unavailable_reason,
+                       license=excluded.license,
+                       capabilities=excluded.capabilities,
+                       sort_order=excluded.sort_order;
+                """,
+                (mid, variant.get("name") or mid, family, manifest.get("id") or family,
+                 actual_path_str, int(available), reason, license_name, caps,
+                 order * 100 + index, now)
+            )
     con.commit()
 
 # ===========================================================================
@@ -1275,7 +1167,7 @@ def assemble_caption(segments) -> str:
     return "\n".join(lines).strip()
 
 def caption_to_style(caption: str) -> str:
-    """Extract a concise style tagline for YuE2 from a structured caption."""
+    """Extract a concise style tagline from a structured caption."""
     lines = [ln.strip() for ln in caption.splitlines() if ln.strip()]
     style_bits = []
     for ln in lines:
@@ -1295,14 +1187,17 @@ def caption_to_style(caption: str) -> str:
     return lines[0] if lines else "indie pop, acoustic guitar, warm vocal"
 
 def render_for_model(con: sqlite3.Connection, prompt_id: int, model_id: str) -> str:
-    row = con.execute("SELECT capabilities, family FROM models WHERE id = ?", (model_id,)).fetchone()
-    caps = json.loads(row["capabilities"]) if row else {}
-    family = row["family"] if row else ("yue2" if "yue2" in model_id.lower() else "minimax_music3")
-    fmt = caps.get("prompt_format", "structured" if family == "minimax_music3" else "tagline")
+    found = engine_for(model_id)
+    fmt = _engine_block(found[1]).get("prompt_format") if found else None
+    if not fmt:
+        row = con.execute("SELECT capabilities FROM models WHERE id = ?", (model_id,)).fetchone()
+        try:
+            fmt = json.loads(row["capabilities"]).get("prompt_format") if row else None
+        except (TypeError, ValueError):
+            fmt = None
 
-    if fmt == "tagline" or family == "yue2":
-        # FR-011 Authoritative YuE2 style line:
-        # language -> genre -> vocal character -> instruments -> groove/mood -> BPM -> exclusions
+    if fmt == "tagline":
+        # Style line order: language, genre, vocal character, instruments, groove/mood, BPM.
         p = con.execute(
             """SELECT title, genre, subgenre, bpm, music_key, scale, vocal,
                       time_signature, vocal_register, language, core_palette
@@ -1372,7 +1267,7 @@ def render_for_model(con: sqlite3.Connection, prompt_id: int, model_id: str) -> 
                 bits.append(f"{p['time_signature']} time")
 
         style_line = ", ".join(b for b in bits if b)
-        emit("log", component="template", level="info", message="Rendered YuE2 style tagline", detail=f"words={len(style_line.split())} chars={len(style_line)}")
+        emit("log", component="template", level="info", message="Rendered style tagline", detail=f"words={len(style_line.split())} chars={len(style_line)}")
         return style_line
 
     segs = con.execute(
@@ -1663,9 +1558,12 @@ def _tkey_grammar(key: str, scale: str) -> str:
     if not k:
         return ""
     root = _NOTE_TO_TKEY.get(k.upper())
+    minor = (scale or "").strip().lower().startswith("min")
+    if root is None and k[-1:] == "m":
+        # Already in TKEY form (e.g. 'F#m' read back from a file).
+        root, minor = _NOTE_TO_TKEY.get(k[:-1].upper()), True
     if root is None:
         return ""
-    minor = (scale or "").strip().lower().startswith("min")
     return root + ("m" if minor else "")
 
 
@@ -1674,9 +1572,9 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
 
     Supports mp3 (ID3v2.4), m4a/aac (MP4 atoms), flac (Vorbis), and wav (RIFF via ID3).
 
-    Recognised standard keys: title, artist, album, album_artist, genre, composer,
-    bpm (measured), key + scale (-> TKEY grammar), duration_ms (-> TLEN), comment,
-    lyrics.
+    Recognised standard keys: title, artist, album, album_artist, track, genre (one string
+    or a list, written as separate values), composer, bpm (measured), key + scale (-> TKEY
+    grammar), duration_ms (-> TLEN), year (-> TDRC / ©day / DATE), comment, lyrics.
 
     Namespaced custom groups (each an optional dict in `meta`) are written as prefixed
     TXXX frames / freeform MP4 atoms / Vorbis comments and read back by read_audio_tags:
@@ -1695,16 +1593,20 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
     ext = p.suffix.lower().lstrip(".")
 
     title = _tag_text(meta.get("title"))
-    artist = _tag_text(meta.get("artist")) or "MusicStudio"
-    album_artist = _tag_text(meta.get("album_artist")) or "MusicStudio"
+    artist = _tag_text(meta.get("artist"))
+    album_artist = _tag_text(meta.get("album_artist"))
     album = _tag_text(meta.get("album"))
-    genre = _tag_text(meta.get("genre"))
+    raw_genre = meta.get("genre")
+    genres = [g for g in map(_tag_text, raw_genre if isinstance(raw_genre, (list, tuple))
+                             else [raw_genre]) if g]
     composer = _tag_text(meta.get("composer"))
     comment = _tag_text(meta.get("comment"))
     lyrics = _tag_text(meta.get("lyrics"))
     bpm = meta.get("bpm")
     tkey = _tkey_grammar(_tag_text(meta.get("key")), _tag_text(meta.get("scale")))
     duration_ms = meta.get("duration_ms")
+    track = _tag_text(meta.get("track"))
+    year = _tag_text(meta.get("year"))
 
     # Namespaced custom groups: {prefix: {key: value}}.
     groups: dict[str, dict] = {}
@@ -1729,8 +1631,8 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
     try:
         if ext == "mp3" or ext == "wav":
             from mutagen.id3 import (
-                ID3, ID3NoHeaderError, TIT2, TPE1, TPE2, TALB, TCON, TBPM, TKEY,
-                TLEN, TCOM, COMM, USLT, TXXX,
+                ID3, ID3NoHeaderError, TIT2, TPE1, TPE2, TALB, TRCK, TCON, TBPM, TKEY,
+                TLEN, TCOM, COMM, USLT, TXXX, TDRC,
             )
             if ext == "wav":
                 from mutagen.wave import WAVE
@@ -1751,8 +1653,10 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
                 tags.add(TPE2(encoding=3, text=album_artist))
             if album:
                 tags.add(TALB(encoding=3, text=album))
-            if genre:
-                tags.add(TCON(encoding=3, text=genre))
+            if track:
+                tags.add(TRCK(encoding=3, text=track))
+            if genres:
+                tags.add(TCON(encoding=3, text=genres))
             if composer:
                 tags.add(TCOM(encoding=3, text=composer))
             if bpm not in (None, ""):
@@ -1761,6 +1665,9 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
                 tags.add(TKEY(encoding=3, text=tkey))
             if duration_ms not in (None, ""):
                 tags.add(TLEN(encoding=3, text=str(int(duration_ms))))
+            if year:
+                tags.delall("TYER")   # TDRC supersedes the ID3v2.3 TYER frame
+                tags.add(TDRC(encoding=3, text=year))
             if comment:
                 tags.add(COMM(encoding=3, lang="eng", desc="", text=comment))
             if lyrics:
@@ -1783,8 +1690,13 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
                 audio["aART"] = album_artist
             if album:
                 audio["\xa9alb"] = album
-            if genre:
-                audio["\xa9gen"] = genre
+            n = track.split("/")[0]
+            if n.isdigit():
+                audio["trkn"] = [(int(n), 0)]
+            if year:
+                audio["\xa9day"] = year
+            if genres:
+                audio["\xa9gen"] = genres
             if composer:
                 audio["\xa9wrt"] = composer
             if comment:
@@ -1810,8 +1722,12 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
                 audio["albumartist"] = album_artist
             if album:
                 audio["album"] = album
-            if genre:
-                audio["genre"] = genre
+            if track:
+                audio["tracknumber"] = track
+            if year:
+                audio["date"] = year
+            if genres:
+                audio["genre"] = genres
             if composer:
                 audio["composer"] = composer
             if comment:
@@ -1838,10 +1754,44 @@ def tag_audio_file(path: str | Path, meta: dict) -> bool:
     return True
 
 
+def measure_audio_seconds(path: str | Path | None, analysis: dict | str | None = None) -> float | None:
+    """Measured length of a delivered audio file, in seconds.
+
+    Reads the container with mutagen. If the file is missing or unreadable, falls back to
+    the analysed `duration_ms`. Never substitutes the requested generation duration.
+    """
+    if path:
+        try:
+            from mutagen import File as MutagenFile, MutagenError
+        except ImportError:
+            MutagenFile = None
+        if MutagenFile is not None:
+            try:
+                audio = MutagenFile(str(path))
+            except (MutagenError, OSError, ValueError):
+                audio = None
+            length = getattr(getattr(audio, "info", None), "length", None)
+            if isinstance(length, (int, float)) and math.isfinite(length) and length > 0:
+                return round(float(length), 3)
+    if isinstance(analysis, str):
+        try:
+            analysis = json.loads(analysis)
+        except ValueError:
+            analysis = None
+    if isinstance(analysis, dict):
+        try:
+            milliseconds = float(analysis.get("duration_ms"))
+        except (TypeError, ValueError):
+            return None
+        if math.isfinite(milliseconds) and milliseconds > 0:
+            return round(milliseconds / 1000, 3)
+    return None
+
+
 def read_audio_tags(path: str | Path) -> dict:
     """Read tags from an audio file into a tag_audio_file()-shaped dict.
 
-    Standard keys (title/artist/album_artist/album/genre/composer/bpm/key/
+    Standard keys (title/artist/album_artist/album/track/genre/composer/bpm/key/
     duration_ms/comment/lyrics) plus namespaced custom groups reconstructed into
     nested dicts: gen/target/dsp/norm/sb. Symmetric with tag_audio_file so conversions
     round-trip. Best-effort: returns {} on failure or unsupported container.
@@ -1875,8 +1825,9 @@ def read_audio_tags(path: str | Path) -> dict:
                 except ID3NoHeaderError:
                     return {}
             frame_map = {"TIT2": "title", "TPE1": "artist", "TPE2": "album_artist",
-                         "TALB": "album", "TCON": "genre", "TCOM": "composer",
-                         "TBPM": "bpm", "TKEY": "key", "TLEN": "duration_ms"}
+                         "TALB": "album", "TRCK": "track", "TCON": "genre",
+                         "TCOM": "composer", "TBPM": "bpm", "TKEY": "key",
+                         "TLEN": "duration_ms"}
             for fid, key in frame_map.items():
                 if fid in tags:
                     out[key] = str(tags[fid].text[0])
@@ -1886,17 +1837,27 @@ def read_audio_tags(path: str | Path) -> dict:
                 out["lyrics"] = str(tags["USLT::eng"].text)
             for frame in tags.getall("TXXX"):
                 _stash_custom(frame.desc or "", str(frame.text[0]))
+            if "TCON" in tags:
+                out["genre"] = [str(g) for g in tags["TCON"].text]
+            if "TDRC" in tags:
+                out["year"] = str(tags["TDRC"].text[0])
+            elif "TYER" in tags:   # ID3v2.3
+                out["year"] = str(tags["TYER"].text[0])
         elif ext in ("m4a", "mp4", "aac"):
             from mutagen.mp4 import MP4
             audio = MP4(str(p))
             atom_map = {"\xa9nam": "title", "\xa9ART": "artist", "aART": "album_artist",
                         "\xa9alb": "album", "\xa9gen": "genre", "\xa9wrt": "composer",
-                        "\xa9cmt": "comment", "\xa9lyr": "lyrics"}
+                        "\xa9cmt": "comment", "\xa9lyr": "lyrics", "\xa9day": "year"}
             for atom, key in atom_map.items():
                 if atom in audio:
                     out[key] = str(audio[atom][0])
+            if "\xa9gen" in audio:
+                out["genre"] = [str(g) for g in audio["\xa9gen"]]
             if "tmpo" in audio:
                 out["bpm"] = int(audio["tmpo"][0])
+            if "trkn" in audio:
+                out["track"] = str(audio["trkn"][0][0])
             if getattr(audio, "info", None) and getattr(audio.info, "length", None):
                 out["duration_ms"] = int(round(audio.info.length * 1000))
             for atom, vals in audio.items():
@@ -1911,11 +1872,14 @@ def read_audio_tags(path: str | Path) -> dict:
             from mutagen.flac import FLAC
             audio = FLAC(str(p))
             direct = {"title": "title", "artist": "artist", "albumartist": "album_artist",
-                      "album": "album", "genre": "genre", "composer": "composer",
-                      "comment": "comment", "lyrics": "lyrics", "bpm": "bpm"}
+                      "album": "album", "tracknumber": "track", "genre": "genre",
+                      "composer": "composer", "comment": "comment", "lyrics": "lyrics",
+                      "bpm": "bpm", "date": "year", "year": "year"}
             for vk, key in direct.items():
                 if vk in audio:
                     out[key] = audio[vk][0]
+            if "genre" in audio:
+                out["genre"] = list(audio["genre"])
             if "initialkey" in audio:
                 out["key"] = audio["initialkey"][0]
             if getattr(audio, "info", None) and getattr(audio.info, "length", None):
@@ -2143,361 +2107,157 @@ def convert_audio(input_file: str, target_format: str, output_file: str | None =
     return {"status": "ok", "format": fmt, "path": dst, "size_bytes": size, "elapsed_sec": elapsed}
 
 # ===========================================================================
-# MiniMax Music 3 Generation Execution
-# ===========================================================================
-
-MINIMAX_WRAPPER_TEMPLATE = '''
-import sys, time, json
-import mlx.core as mx
-import mlx_audio.music.models.minimax_music3.ar as ar
-import mlx_audio.music.models.minimax_music3.euler as euler
-import mlx_audio.music.models.minimax_music3.minimax_music3 as minimax_music3
-import mlx_audio.music.models.minimax_music3.config as config
-
-config.DIT_CFG_SCALE = {dit_cfg}
-config.AR_CFG_SCALE = {ar_cfg}
-
-WALL = [time.time()]
-STAGE = {{}}
-
-def stage_log(msg, component="model", level="info", detail=""):
-    print(json.dumps({{"event": "log", "component": component, "level": level, "message": msg, "detail": detail}}), flush=True)
-
-try:
-    import subprocess as _sp
-    _mem = int(_sp.check_output(["sysctl", "-n", "hw.memsize"]).decode().strip())
-    _limit = int(_mem * 0.75)
-    mx.set_wired_limit(_limit)
-    stage_log(f"Wired memory limit {{_limit / (1024**3):.1f}} GB", component="power", level="info", detail=f"limit_bytes={{_limit}}")
-except Exception as _e:
-    stage_log(f"Could not set wired limit: {{_e}}", component="power", level="warn")
-
-_orig_frames = ar.generate_frame_hiddens
-
-def patched_generate_frame_hiddens(language_model, depth, config, text_ids, max_frames, seed=0):
-    if "load" not in STAGE:
-        STAGE["load"] = time.time() - WALL[0]
-        stage_log(f"Model load + imports: {{STAGE['load']:.1f}}s", component="model", level="info", detail=f"load_sec={{STAGE['load']:.2f}}")
-    stage_log("Starting GPU synthesis loop...", component="ar", level="debug")
-
-    mx.random.seed(seed)
-    key = mx.random.key(seed)
-    embeddings = language_model.model.embed_tokens(text_ids)
-    hidden, cache = ar.qwen3_hidden(language_model, embeddings)
-    last_hidden = hidden[:, -1]
-    frames = []
-    t0 = time.time()
-
-    for i in range(max_frames + 1):
-        key, subkey = mx.random.split(key)
-        result = ar.ar_one_frame(
-            language_model, depth, config, last_hidden, cache, subkey,
-            emit_frame=i > 0,
-        )
-        last_hidden, cache = result.last_hidden, result.cache
-
-        if i > 0 and i % 25 == 0:
-            mx.eval(result.semantic_code)
-            el = time.time() - t0
-            fps = i / max(el, 1e-9)
-            stage_log(f"{{i}}/{{max_frames}} frames ({{fps:.1f}} f/s)", component="ar", level="debug", detail=f"fps={{fps:.1f}}")
-            print(json.dumps({{"event": "progress", "component": "ar", "level": "debug", "stage": "ar", "frame": i, "max_frames": max_frames, "fps": round(fps, 1), "elapsed": round(el, 1)}}), flush=True)
-
-        if result.ended:
-            stage_log(f"EOS at frame {{i}}", component="ar", level="info", detail=f"frame={{i}}")
-            break
-        if i > 0:
-            frames.append(result.frame_hidden)
-            if len(frames) >= max_frames:
-                break
-
-    if not frames:
-        raise RuntimeError("No frames generated")
-
-    el = time.time() - t0
-    STAGE["ar"] = el
-    stage_log(f"Finished {{len(frames)}} frames in {{el:.1f}}s ({{len(frames) / max(el, 1e-9):.1f}} f/s avg)", component="ar", level="info", detail=f"frames={{len(frames)}} elapsed={{el:.2f}}s")
-    return mx.stack(frames, axis=1)
-ar.generate_frame_hiddens = patched_generate_frame_hiddens
-minimax_music3.generate_frame_hiddens = patched_generate_frame_hiddens
-
-_orig_denoise = euler.denoise_chunk
-_chunks = [0]
-
-def patched_denoise_chunk(*a, **kw):
-    _chunks[0] += 1
-    t0 = time.time()
-    res = _orig_denoise(*a, **kw)
-    mx.eval(res)
-    el = time.time() - t0
-    stage_log(f"Chunk {{_chunks[0]}} solved in {{el:.2f}}s", component="flow", level="debug", detail=f"chunk={{_chunks[0]}} elapsed={{el:.2f}}s")
-    print(json.dumps({{"event": "progress", "component": "flow", "level": "debug", "stage": "dit", "chunk": _chunks[0], "elapsed": round(el, 2)}}), flush=True)
-    return res
-
-euler.denoise_chunk = patched_denoise_chunk
-minimax_music3.denoise_chunk = patched_denoise_chunk
-
-import mlx_audio.music.generate as gen
-
-if __name__ == "__main__":
-    try:
-        gen.main()
-    finally:
-        total = time.time() - WALL[0]
-        timings = {{"event": "timings", "total": round(total, 2), "chunks": _chunks[0]}}
-        timings.update({{k: round(v, 2) for k, v in STAGE.items()}})
-        print(json.dumps(timings), flush=True)
-'''
-
-def write_minimax_wrapper(guidance: float) -> Path:
-    dit_cfg = float(guidance)
-    ar_cfg = 1.0
-    src = MINIMAX_WRAPPER_TEMPLATE.format(dit_cfg=dit_cfg, ar_cfg=ar_cfg)
-    tmp_dir = Path(tempfile.gettempdir()) / "musicstudio"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    path = tmp_dir / f"wrapper_{os.getpid()}_{int(guidance*100)}.py"
-    path.write_text(src, encoding="utf-8")
-    return path
-
-# ===========================================================================
 # Generation Orchestration
 # ===========================================================================
 
-def safe_filename_stem(title: str, max_len: int = 80) -> str:
-    """Make a title safe as a macOS/ffmpeg filename stem; empty if nothing usable remains."""
-    stem = re.sub(r'[\x00-\x1f/\\:*?"<>|]+', " ", title)
-    stem = re.sub(r"\s+", " ", stem).strip(" .")
-    return stem[:max_len].rstrip(" .")
+def _model_name(con: sqlite3.Connection, model_id: str) -> str:
+    row = con.execute("SELECT name FROM models WHERE id = ?", (model_id,)).fetchone() if model_id else None
+    if row and row["name"]:
+        return row["name"]
+    return (model_id or "").split(":", 1)[-1] or "Unknown model"
+
+
+def identity_tags(con: sqlite3.Connection, model_id: str, seed, title: str, take_number) -> dict:
+    """Artist/album fields describing what made the track, never the app.
+
+    Artist is the model plus seed, the two values needed to re-render it. Album Artist is
+    the model, so a library groups tracks by engine. Album is the song title, so every
+    take of a song sits together, with Track as the take number."""
+    model = _model_name(con, model_id)
+    return {
+        "artist": f"{model} · Seed {seed}" if seed not in (None, "") else model,
+        "album_artist": model,
+        "album": title,
+        "track": take_number,
+    }
+
+
+def job_provenance(con: sqlite3.Connection, job_id) -> dict:
+    """Batch, CoT mode and Songwriter link recorded on the queued job ({} without one)."""
+    row = con.execute("SELECT batch_id, params FROM jobs WHERE id = ?", (job_id,)).fetchone() if job_id else None
+    if row is None:
+        return {}
+    try:
+        params = json.loads(row["params"] or "{}")
+    except ValueError:
+        params = {}
+    return {"batch_id": row["batch_id"], "cot": params.get("cot"),
+            "songwriter_id": params.get("songwriter_id"),
+            "songwriter_revision": params.get("songwriter_revision"),
+            "genre": params.get("genre"), "subgenre": params.get("subgenre")}
+
+
+def songwriter_genres(song_id, revision) -> tuple[str, str] | None:
+    """(genre, subgenre) of a Songwriter song: ("", "") if it has none or is unknown,
+    None if the API could not be reached."""
+    if not song_id:
+        return ("", "")
+    base = os.environ.get("SONGWRITER_API_URL", "http://127.0.0.1:8000").rstrip("/")
+    token = os.environ.get("SONGWRITER_API_TOKEN", "musicstudio")
+    query = f"?revision={int(revision)}" if revision else ""
+    req = urllib.request.Request(f"{base}/v1/songs/{urllib.parse.quote(str(song_id))}{query}",
+                                 headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            song = json.loads(resp.read())
+    except urllib.error.HTTPError:
+        return ("", "")
+    except (urllib.error.URLError, OSError):
+        return None
+    except ValueError:
+        return ("", "")
+    creative = song.get("creative") or {}
+
+    def pick(key: str) -> str:
+        for v in (song.get(key), creative.get(key)):
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    return pick("genre"), pick("subgenre")
+
+
+def _read_text(path) -> str:
+    try:
+        return Path(path).read_text("utf-8").strip() if path else ""
+    except OSError:
+        return ""
 
 
 def generate_one(
     con: sqlite3.Connection, *, model_path: str, caption: str, lyrics: str,
-    duration: float, steps: int, guidance: float, seed: int,
-    target_format: str, model_id: str = "", family: str = "minimax_music3",
-    cot: str = "full", abc_file: str | None = None,
+    duration: float, steps: int | None, guidance: float | None, seed: int,
+    target_format: str, model_id: str = "", family: str = "",
+    cot: str = "full", abc_file: str | None = None, extra_options: dict | None = None,
     prompt_id: int | None = None, job_id: int | None = None,
     index: int = 1, total: int = 1, title: str | None = None,
+    genre: str | None = None, subgenre: str | None = None,
 ) -> dict:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Songwriter imports are named "[Title]_[Timestamp]"; everything else keeps "song_[Timestamp]".
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    base = safe_filename_stem(title) if title else ""
-    base = f"{base}_{stamp}" if base else f"song_{stamp}"
-    wav_path = OUTPUT_DIR / f"{base}.wav"
-    suffix = 2
-    while wav_path.exists():
-        wav_path = OUTPUT_DIR / f"{base}_{suffix:02d}.wav"
-        suffix += 1
+    prow = con.execute(
+        "SELECT title, genre, subgenre, bpm, music_key, scale, vocal, pro_tip, "
+        "time_signature FROM prompts WHERE id = ?", (prompt_id,)
+    ).fetchone() if prompt_id else None
+    song_title = (title or "").strip() or ((prow["title"] or "").strip() if prow else "") or "Untitled"
+    wav_path, take_number = allocate_output_path(con, OUTPUT_DIR, song_title, target_format)
 
     label = f"[Song {index}/{total}]" if total > 1 else f"[Song {index}]"
+    found = engine_for(model_id) or (engine_for(family) if family else None)
+    manifest = found[1] if found else {}
+    if not family and found:
+        family = found[0]
+    controls = engine_controls(manifest)
+    if "steps" in controls:
+        steps = chosen_control(manifest, "steps", steps)
+        if steps is not None:
+            steps = int(steps)
+    if "guidance" in controls:
+        guidance = chosen_control(manifest, "guidance", guidance)
+        if guidance is not None:
+            guidance = float(guidance)
     emit("start", model=model_id or model_path, caption=caption, duration=duration,
          steps=steps, seed=seed, target_format=target_format,
          family=family, index=index, total=total)
 
     t_start = time.time()
-    env = dict(os.environ)
-    env["PYTHONUNBUFFERED"] = "1"
-    env["TQDM_DISABLE"] = "1"
-
     sidecar_path: Path | None = None
-
-    if family == "yue2":
-        style_text = caption_to_style(caption)
-        lyr_text = lyrics.strip() if lyrics and lyrics.strip() else "[Instrumental]"
-
-        have_lyra = yue2_engine_available()
-
-        if have_lyra and ((Path(model_path) / "conversion.json").exists() or "vanch007" in model_id):
-            vae_path = find_vae_path()
-            precision = "8bit" if ("8bit" in model_id.lower() or "8bit" in str(model_path).lower()) else "bf16"
-            prepare_yue2_conversion(Path(model_path))
-            required_precision_file = Path(model_path) / f"ar-{precision}.safetensors"
-            if not required_precision_file.is_file():
-                raise RuntimeError(f"YuE2 {precision} weights are not installed")
-            staging_dir = Path(tempfile.gettempdir()) / "musicstudio_yue2" / f"run_{stamp}"
-            staging_dir.mkdir(parents=True, exist_ok=True)
-
-            cmd = [
-                sys.executable, "-m", "lyra.cli", "generate",
-                "--model", str(model_path),
-                "--vae", str(vae_path) if vae_path else "m-a-p/YuE2-Vae",
-                "--precision", precision,
-                "--mode", cot,
-                "--style", style_text,
-                "--lyrics", lyr_text,
-                "--seed", str(seed),
-                "--cfg-scale", str(guidance),
-                "--output", str(staging_dir),
-                "--offline",
-            ]
-            if abc_file and Path(abc_file).exists():
-                cmd += ["--abc", str(abc_file)]
-
-            emit("log", component="model", level="info", message=f"{label} [mlx-Yue] Launching generation: style='{style_text}', precision={precision}, mode={cot}, seed={seed}")
-
-            child_tail: deque[str] = deque(maxlen=30)
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
-            for raw_line in iter(proc.stdout.readline, ""):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                child_tail.append(line)
-
-                if "Planning score:" in line:
-                    emit("progress", component="cot", level="info", stage="plan", message=line)
-                elif "Generating song:" in line or "Generating audio tokens" in line:
-                    emit("progress", component="ar", level="debug", stage="semantic", message=line)
-                elif "Synthesizing audio:" in line:
-                    m = re.search(r"(\d+)/(\d+)\s+steps", line)
-                    if m:
-                        cur_st = int(m.group(1))
-                        tot_st = int(m.group(2))
-                        emit("progress", component="nar", level="debug", stage="nar", step=cur_st, total_steps=tot_st, message=line)
-                    else:
-                        emit("progress", component="nar", level="debug", stage="nar", message=line)
-                elif "Decoding audio:" in line:
-                    emit("progress", component="vae", level="info", stage="vae", message=line)
-                emit("log", component="model", level="debug", message=line)
-
-            proc.wait()
-            if proc.returncode != 0:
-                error = child_process_error("YuE2", proc.returncode, child_tail)
-                emit("error", component="worker", level="error", message=str(error), job_id=job_id)
-                raise error
-
-            staged_audio = staging_dir / "audio.flac"
-            if not staged_audio.exists():
-                staged_audio = staging_dir / "audio.wav"
-
-            if staged_audio.exists():
-                if staged_audio.suffix.lower() == ".flac":
-                    _wav_via_afconvert(str(staged_audio), str(wav_path), "WAVE", "LEI16")
-                else:
-                    shutil.copyfile(staged_audio, wav_path)
-            staged_abc = staging_dir / "score.abc"
-            if staged_abc.exists():
-                sidecar_dest = wav_path.with_suffix(".abc")
-                shutil.copyfile(staged_abc, sidecar_dest)
-                sidecar_path = sidecar_dest
-
-            # Remove staging dir AND the engine's sibling resource-telemetry files
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            for ext in (".resources.json", ".resources.jsonl"):
-                sibling = staging_dir.parent / (staging_dir.name + ext)
-                if sibling.exists():
-                    try:
-                        sibling.unlink()
-                    except Exception:
-                        pass
-        else:
-            yue2_script = find_yue2_engine_script()
-            if not yue2_script:
-                msg = "YuE2 engine (mlx-yue or generate.py) not found. Please install vanch007/mlx-Yue."
-                emit("error", message=msg)
-                if job_id:
-                    con.execute("UPDATE jobs SET status='error', error=?, finished_at=? WHERE id=?",
-                                (msg, time.time(), job_id))
-                    con.commit()
-                raise RuntimeError(msg)
-
-            max_semantic_tokens = max(250, min(9000, int(duration * 25)))
-            cmd = [
-                sys.executable, "-u", str(yue2_script),
-                "--model", model_path,
-                "--style", style_text,
-                "--lyrics", lyr_text,
-                "--cot", cot,
-                "--steps", str(steps),
-                "--seed", str(seed),
-                "--cfg-scale", str(guidance),
-                "--max-semantic-tokens", str(max_semantic_tokens),
-                "--out", str(wav_path)
-            ]
-            if abc_file and Path(abc_file).exists():
-                cmd += ["--abc-file", str(abc_file)]
-
-            emit("log", message=f"{label} [YuE2] Launching generation: style='{style_text}', steps={steps}, cot={cot}, tokens={max_semantic_tokens}")
-
-            child_tail = deque(maxlen=30)
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
-            for raw_line in iter(proc.stdout.readline, ""):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                child_tail.append(line)
-                if "[plan]" in line:
-                    emit("progress", component="cot", level="info", stage="plan", message=line)
-                elif "[semantic]" in line:
-                    emit("progress", component="ar", level="debug", stage="semantic", message=line)
-                elif "[nar]" in line and "step" in line:
-                    m = re.search(r"step\s+(\d+)/(\d+)", line)
-                    if m:
-                        emit("progress", component="nar", level="debug", stage="nar", step=int(m.group(1)), total_steps=int(m.group(2)), message=line)
-                    else:
-                        emit("progress", component="nar", level="debug", stage="nar", message=line)
-                elif "[vae]" in line:
-                    emit("progress", component="vae", level="info", stage="vae", message=line)
-                else:
-                    emit("log", component="model", level="debug", message=line)
-
-            proc.wait()
-            if proc.returncode != 0:
-                error = child_process_error("YuE2", proc.returncode, child_tail)
-                emit("error", component="worker", level="error", message=str(error), job_id=job_id)
-                raise error
-
-            possible_abc = wav_path.with_suffix(".abc")
-            if possible_abc.exists():
-                sidecar_path = possible_abc
-
-    else:
-        # MiniMax Music 3 (FR-007 Token Safety & Budget Check)
-        initial_tokens, count_method = count_prompt_tokens(caption, lyrics or "[instrumental]", model_path)
-        if initial_tokens > DEFAULT_PROMPT_TOKEN_BUDGET:
-            caption, lyrics, final_tokens, dropped, count_method = trim_prompt_for_budget(
-                caption, lyrics, DEFAULT_PROMPT_TOKEN_BUDGET, model_path
-            )
-            emit("log", component="tokenizer", level="warn",
-                 message=f"Prompt exceeded budget ({initial_tokens} tokens > {DEFAULT_PROMPT_TOKEN_BUDGET}). Auto-trimmed {dropped} lyric line(s) to {final_tokens} tokens.",
-                 detail=f"method={count_method} dropped_lines={dropped} initial={initial_tokens} final={final_tokens}")
-        else:
-            emit("log", component="tokenizer", level="info",
-                 message=f"Prompt tokens: {initial_tokens}/{DEFAULT_PROMPT_TOKEN_BUDGET} ({count_method})",
-                 detail=f"method={count_method} remaining={DEFAULT_PROMPT_TOKEN_BUDGET - initial_tokens}")
-
-        wrapper = write_minimax_wrapper(guidance)
-        cmd = [
-            sys.executable, "-u", str(wrapper),
-            "--model", model_path,
-            "--caption", caption,
-            "--lyrics", lyrics or "[instrumental]",
-            "--steps", str(steps),
-            "--seed", str(seed),
-            "--output", str(wav_path),
-        ]
-        if duration:
-            cmd += ["--duration", str(duration)]
-
-        emit("log", component="model", level="info", message=f"{label} [MiniMax] Launching MLX generation: duration={duration}s, steps={steps}, guidance={guidance}")
-
-        child_tail = deque(maxlen=30)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
-        for raw_line in iter(proc.stdout.readline, ""):
-            line = raw_line.strip()
-            if not line:
-                continue
-            child_tail.append(line)
-            if line.startswith('{"event"'):
-                print(line, flush=True)
-            else:
-                emit("log", component="model", level="debug", message=line)
-        proc.wait()
-
-        if proc.returncode != 0:
-            error = child_process_error("MiniMax", proc.returncode, child_tail)
-            emit("error", component="worker", level="error", message=str(error), job_id=job_id)
-            raise error
+    lyrics_in = lyrics or ""
+    # The app sends the engine's instrumental tag as the lyrics of an instrumental take.
+    instrumental = lyrics_in.strip().lower() in ("", "[instrumental]")
+    variant_options = found[2].get("options") if found else None
+    options: dict[str, Any] = dict(variant_options) if isinstance(variant_options, dict) else {}
+    if "steps" in controls and steps is not None:
+        options["steps"] = steps
+    if "guidance" in controls and guidance is not None:
+        options["guidance"] = guidance
+    if "cot" in controls:
+        options["cot"] = cot
+    if "abc" in controls:
+        abc_text = _read_text(abc_file) if abc_file and Path(abc_file).exists() else ""
+        if abc_text:
+            options["abc"] = abc_text
+    # The engine's own controls with no dedicated job field (job params `options`).
+    # Only controls the manifest declares are passed on.
+    for name, value in (extra_options or {}).items():
+        if name in controls and name not in ("steps", "guidance", "cot", "abc", "precision"):
+            options[name] = value
+    detail = f", cot={cot}" if "cot" in controls else f", duration={duration}s"
+    emit("log", component="model", level="info",
+         message=f"{label} Launching {family} engine: steps={steps}, guidance={guidance}, seed={seed}" + detail)
+    # Each engine runs in its own Python environment (docs/ENGINE_PLUGINS.md).
+    reply = run_engine(
+        family=family, label=label, job_id=job_id, emit=emit,
+        engines_dir=ENGINES_DIR, bundle_dir=ENGINE_BUNDLE_DIR,
+        params={"caption": caption, "lyrics": lyrics_in, "instrumental": instrumental,
+                "seed": int(seed), "preset": "default", "options": options,
+                "max_duration_sec": float(duration), "model_dir": str(model_path),
+                "models_dir": str(MODELS_DIR), "output_path": str(wav_path)},
+    )
+    engine_style = (reply.get("used") or {}).get("style", "")  # style line the engine reports, for replication
+    for sidecar in reply.get("sidecar_files") or []:
+        if str(sidecar).endswith(".abc") and Path(sidecar).is_file():
+            sidecar_path = Path(sidecar)
 
     elapsed = round(time.time() - t_start, 2)
     final_output = str(wav_path)
@@ -2537,28 +2297,10 @@ def generate_one(
         else:
             emit("log", component="convert", level="warn", message=f"Conversion failed: {conv.get('error')}; keeping WAV")
 
-    # Write native tags (ID3 / MP4 / Vorbis / RIFF) into the delivered file.
-    prow = None
-    if prompt_id:
-        try:
-            prow = con.execute(
-                "SELECT title, genre, subgenre, bpm, music_key, scale, vocal, pro_tip, "
-                "time_signature FROM prompts WHERE id = ?", (prompt_id,)
-            ).fetchone()
-        except Exception:
-            prow = None
-    # Album groups a batch, not a genre, so players don't collapse every track of a
-    # genre into one incoherent album.
-    batch_name = ""
-    if job_id:
-        try:
-            jrow = con.execute("SELECT batch_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if jrow and jrow["batch_id"]:
-                batch_name = f"MusicStudio Batch {jrow['batch_id']}"
-        except Exception:
-            batch_name = ""
-    if not batch_name:
-        batch_name = f"MusicStudio Generations {time.strftime('%Y-%m')}"
+    # Write native tags (ID3 / MP4 / Vorbis / RIFF) into the delivered file. Identity
+    # fields describe what made the track (model + seed) and group takes by song.
+    identity = identity_tags(con, model_id or model_path, seed, song_title, take_number)
+    prov = job_provenance(con, job_id)
 
     target_bpm = (prow["bpm"] if prow else None)
     target_key = (prow["music_key"] if prow else "")
@@ -2580,11 +2322,25 @@ def generate_one(
     gen_group = {
         "model": model_id or model_path, "seed": seed, "steps": steps,
         "guidance": guidance, "duration": duration,
+        "cot": cot if "cot" in controls else "",
+        "style": engine_style if _engine_block(manifest).get("prompt_format") == "tagline" else "",
+        "abc_score": _read_text(sidecar_path),
+        "take_number": take_number,
         "vocal": (prow["vocal"] if prow else ""),
         "time_signature": (prow["time_signature"] if prow else ""),
+        "batch_id": prov.get("batch_id"),
+        "songwriter_id": prov.get("songwriter_id"),
+        "songwriter_revision": prov.get("songwriter_revision"),
     }
+    # Requested genre (what the prompt asked for): the preset, else the job's Songwriter or
+    # template genre. Written to TCON through the ID3v1 mapping and kept in TARGET_*.
+    if prow and (prow["genre"] or prow["subgenre"]):
+        req_genre, req_subgenre = prow["genre"] or "", prow["subgenre"] or ""
+    else:
+        req_genre, req_subgenre = genre or "", subgenre or ""
     target_group = {"target_bpm": target_bpm,
-                    "target_key": _tkey_grammar(target_key, target_scale) or target_key}
+                    "target_key": _tkey_grammar(target_key, target_scale) or target_key,
+                    "genre": req_genre, "subgenre": req_subgenre}
     dsp_group = {k: analysis[k] for k in (
         "camelot", "beat_count", "onset_rate_hz", "mood_descriptor",
         "spectral_centroid_hz", "spectral_rolloff_hz", "zero_crossing_rate",
@@ -2594,11 +2350,9 @@ def generate_one(
         if analysis.get(k) not in (None, "")}
 
     tag_meta = {
-        "title": (prow["title"] if prow else "") or f"MusicStudio {time.strftime('%Y-%m-%d')}",
-        "artist": "MusicStudio",
-        "album_artist": "MusicStudio",
-        "album": batch_name,
-        "genre": (prow["subgenre"] or prow["genre"]) if prow else "",
+        "title": song_title,
+        **identity,
+        "genre": id3_genres(req_genre, req_subgenre),
         "composer": model_id or model_path,
         "comment": "\n\n".join(x for x in (caption, (prow["pro_tip"] if prow else "")) if x),
         "lyrics": lyrics,
@@ -2606,12 +2360,15 @@ def generate_one(
         "key": analysis.get("key") or target_key,
         "scale": analysis.get("scale") or target_scale,
         "duration_ms": analysis.get("duration_ms"),
+        # Recording date: when this take was generated.
+        "year": time.strftime("%Y", time.localtime(t_start)),
         "gen": gen_group, "target": target_group, "dsp": dsp_group, "norm": norm_group,
     }
     if os.path.exists(final_output):
         tag_audio_file(final_output, tag_meta)
 
     size_mb = round(os.path.getsize(final_output) / (1024 * 1024), 2) if os.path.exists(final_output) else 0.0
+    audio_duration = measure_audio_seconds(final_output, analysis)
 
     # The final audio, generation row, and job completion form one irreversible boundary.
     cur = con.cursor()
@@ -2619,16 +2376,17 @@ def generate_one(
     analysis_json = json.dumps(analysis) if analysis else None
     cur.execute(
         """INSERT INTO generations (job_id, prompt_id, model_id, caption, lyrics,
-                                   seed, duration, steps, format, output_file,
+                                   seed, duration, steps, guidance, format, output_file,
                                    sidecar_file, size_mb, elapsed_sec, timings,
-                                   analysis, analyzed_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                   analysis, analyzed_at, created_at, title, take_number,
+                                   audio_duration)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (job_id, prompt_id, model_id or model_path, caption, lyrics,
-         seed, duration, steps, target_format, final_output,
+         seed, duration, steps, guidance, target_format, final_output,
          str(sidecar_path) if sidecar_path else None, size_mb, elapsed, timings_json,
          analysis_json,
          (os.path.getmtime(final_output) if os.path.exists(final_output) else time.time()),
-         time.time()),
+         time.time(), song_title, take_number, audio_duration),
     )
     gen_id = cur.lastrowid
     if job_id:
@@ -2640,11 +2398,14 @@ def generate_one(
     emit("log", component="db", level="info", message=f"Generation #{gen_id} recorded in database", detail=f"id={gen_id} format={target_format} size_mb={size_mb:.2f} elapsed={elapsed:.1f}s")
     item = {
         "id": str(gen_id),
+        "title": song_title,
+        "take_number": take_number,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "model": model_id or model_path,
         "caption": caption,
         "lyrics": lyrics,
         "duration": duration,
+        "audio_duration": audio_duration,
         "steps": steps,
         "guidance": guidance,
         "seed": seed,
@@ -2684,20 +2445,36 @@ def resolve_model(con: sqlite3.Connection, model_ref: str) -> tuple[str, str, st
                 wpath = str(found.resolve())
         return wpath, row["id"], row["family"]
 
-    # Fallback to direct path or default
+    # A weights folder given by path: family only when a bundled engine serves that name.
     p = Path(model_ref)
     if p.exists():
-        fam = "yue2" if "yue2" in model_ref.lower() else "minimax_music3"
-        return str(p.resolve()), model_ref, fam
+        found = engine_for(model_ref)
+        return str(p.resolve()), model_ref, (found[0] if found else "")
 
     raise ValueError(f"Model '{model_ref}' not found in database or disk")
 
 def cmd_init(args: argparse.Namespace) -> int:
-    con = connect(args.db)
-    con.executescript(SCHEMA_SQL)
+    db_path = Path(args.db).expanduser().resolve()
+    con = connect(db_path)
+    user_tables = con.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchone()[0]
+    if user_tables == 0:
+        seed = STUDIO_DIR / "seed_studio.db"
+        con.close()
+        try:
+            if not seed.is_file():
+                raise FileNotFoundError(seed)
+            for suffix in ("-wal", "-shm"):
+                Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+            shutil.copyfile(seed, db_path)
+        except FileNotFoundError:
+            print(f"Seed database not found: {seed}", file=sys.stderr)
+            return 1
+        con = connect(db_path)
     seed_models(con)
-    apply_migrations(con, Path(args.db).resolve(), CURRENT_SCHEMA_VERSION)
-    print(f"Database initialized at {args.db}")
+    apply_migrations(con, db_path, CURRENT_SCHEMA_VERSION)
+    print(f"Database initialized at {db_path}")
     return 0
 
 def cmd_schema(args: argparse.Namespace) -> int:
@@ -2738,22 +2515,18 @@ def cmd_render(args: argparse.Namespace) -> int:
         print(f"Error: Prompt '{slug}' not found in database", file=sys.stderr)
         return 1
 
-    rendered = render_for_model(con, row["id"], args.model)
+    model_id = args.model or default_model_id()
+    rendered = render_for_model(con, row["id"], model_id)
     print(f"Prompt: {row['title']} (slug: {slug})")
-    print(f"Model:  {args.model}")
+    print(f"Model:  {model_id}")
     print("-" * 60)
     print(rendered)
     print("-" * 60)
     print(f"Length: {len(rendered)} chars, {len(rendered.split())} words")
     return 0
 def cmd_estimate(args: argparse.Namespace) -> int:
-    res = calculate_phase_eta(
-        model_id=args.model,
-        duration=float(args.duration),
-        steps=int(args.steps or (30 if "minimax" in args.model else 32)),
-        cot=args.cot
-    )
-    print(json.dumps(res, indent=2))
+    total = estimate_seconds(args.model or default_model_id(), float(args.duration))
+    print(json.dumps({"total": total}, indent=2))
     return 0
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -2793,7 +2566,7 @@ def cmd_tokens(args: argparse.Namespace) -> int:
     if args.prompt_slug:
         row = con.execute("SELECT id, title, genre FROM prompts WHERE slug = ?", (args.prompt_slug,)).fetchone()
         if row:
-            caption = render_for_model(con, row["id"], "minimax_music3:MiniMax-Music3-mxfp8")
+            caption = render_for_model(con, row["id"], default_model_id())
 
     tokens, method = count_prompt_tokens(caption, lyrics)
     budget = DEFAULT_PROMPT_TOKEN_BUDGET
@@ -2856,120 +2629,154 @@ def _evaluation_payload(row: sqlite3.Row | dict) -> dict:
     }
 
 
-def run_songbench_evaluation(con: sqlite3.Connection, generation_id: int, audio_path: Path) -> bool:
-    """Install if needed, score one committed generation, and isolate all failures."""
-    from songbench import artifact_status, ensure_evaluator, evaluate_song
-    from songbench.convert import EVALUATOR_VERSION
+_SONGBENCH_SCORES = ("melody", "arrangement", "musicality", "vocal", "instrumental", "mixing", "structure")
 
-    audio_path = Path(audio_path).expanduser().resolve()
-    state = artifact_status(MODELS_DIR)
-    initial_status = "evaluating" if state["status"] == "ready" else "installing"
+
+def record_songbench_result(con: sqlite3.Connection, generation_id: int, audio_path: Path,
+                            result: dict | None = None, error: str | None = None) -> bool:
+    """Store one SongBench plugin result, or its failure, for a generation in
+    songbench_evaluations. The plugin has already written its SB_* tags into the file.
+    Emits eval_complete/eval_failed."""
     now = time.time()
-    con.execute(
-        """INSERT INTO songbench_evaluations
-               (generation_id, status, evaluator_version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(generation_id) DO UPDATE SET
-               status=excluded.status, error=NULL, updated_at=excluded.updated_at""",
-        (generation_id, initial_status, EVALUATOR_VERSION, now, now),
-    )
-    con.commit()
-
-    try:
-        if initial_status == "installing":
-            emit("eval_install_start", component="eval", level="info",
-                 generation_id=generation_id, stage="starting", fraction=0.0)
-
-        def progress(update: dict[str, object]) -> None:
-            emit("eval_install_progress", component="eval", level="info",
-                 generation_id=generation_id, **update)
-
-        ensure_evaluator(MODELS_DIR, progress)
-        con.execute(
-            "UPDATE songbench_evaluations SET status='evaluating', error=NULL, updated_at=? WHERE generation_id=?",
-            (time.time(), generation_id),
-        )
-        con.commit()
-        emit("eval_start", component="eval", level="info", generation_id=generation_id)
-        result = evaluate_song(audio_path, MODELS_DIR)
-        finished = time.time()
-        con.execute(
-            """UPDATE songbench_evaluations SET
-                   status='completed', melody=?, arrangement=?, musicality=?, vocal=?,
-                   instrumental=?, mixing=?, structure=?, overall=?, device=?,
-                   evaluator_version=?, elapsed_sec=?, error=NULL, updated_at=?
-               WHERE generation_id=?""",
-            (result["Melody"], result["Arrangement"], result["Musicality"], result["Vocal"],
-             result["Instrumental"], result["Mixing"], result["Structure"], result["overall"],
-             result["device"], result["evaluator_version"], result["elapsed_sec"], finished,
-             generation_id),
-        )
-        con.commit()
-        # Additive re-tag: write SongBench scores into the already-tagged file so the
-        # scores travel with the audio. Only the sb group is touched.
+    version = str((result or {}).get("evaluator_version") or "songbench-reference-cpu-v1")
+    values: list[float] = []
+    if error is None:
         try:
-            tag_audio_file(audio_path, {"sb": {
-                "score_overall": round(float(result["overall"]), 3),
-                "melody": round(float(result["Melody"]), 3),
-                "arrangement": round(float(result["Arrangement"]), 3),
-                "musicality": round(float(result["Musicality"]), 3),
-                "vocal": round(float(result["Vocal"]), 3),
-                "instrumental": round(float(result["Instrumental"]), 3),
-                "mixing": round(float(result["Mixing"]), 3),
-                "structure": round(float(result["Structure"]), 3),
-                "evaluator_version": result["evaluator_version"],
-            }})
-        except Exception as tag_err:
-            emit("log", component="tag", level="warn",
-                 message=f"SongBench re-tag failed: {tag_err}")
-        row = con.execute(
-            "SELECT * FROM songbench_evaluations WHERE generation_id=?", (generation_id,)
-        ).fetchone()
-        emit("eval_complete", component="eval", level="info", generation_id=generation_id,
-             evaluation=_evaluation_payload(row))
-        return True
-    except Exception as error:
+            scores = (result or {})["scores"]
+            values = [float(scores[name]) for name in _SONGBENCH_SCORES]
+            overall = float((result or {})["overall"])
+            if any(not math.isfinite(v) or not 1.0 <= v <= 10.0 for v in [*values, overall]):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            error = "SongBench returned invalid scores"
+    if error is not None:
         message = (str(error).strip() or "SongBench evaluation failed")[:240]
-        failed = time.time()
         con.execute(
             """INSERT INTO songbench_evaluations
                    (generation_id, status, evaluator_version, error, created_at, updated_at)
                VALUES (?, 'failed', ?, ?, ?, ?)
                ON CONFLICT(generation_id) DO UPDATE SET
-                   status='failed', error=excluded.error, updated_at=excluded.updated_at""",
-            (generation_id, EVALUATOR_VERSION, message, failed, failed),
+                   status='failed', evaluator_version=excluded.evaluator_version,
+                   error=excluded.error, updated_at=excluded.updated_at""",
+            (generation_id, version, message, now, now),
         )
         con.commit()
         emit("eval_failed", component="eval", level="warn", generation_id=generation_id,
              error=message, message=message)
         return False
+    con.execute(
+        """INSERT INTO songbench_evaluations
+               (generation_id, status, melody, arrangement, musicality, vocal, instrumental,
+                mixing, structure, overall, device, evaluator_version, elapsed_sec, error,
+                created_at, updated_at)
+           VALUES (?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+           ON CONFLICT(generation_id) DO UPDATE SET
+               status='completed', melody=excluded.melody, arrangement=excluded.arrangement,
+               musicality=excluded.musicality, vocal=excluded.vocal,
+               instrumental=excluded.instrumental, mixing=excluded.mixing,
+               structure=excluded.structure, overall=excluded.overall, device=excluded.device,
+               evaluator_version=excluded.evaluator_version,
+               elapsed_sec=excluded.elapsed_sec, error=NULL, updated_at=excluded.updated_at""",
+        (generation_id, *values, overall, str(result.get("device") or "cpu"), version,
+         float(result.get("elapsed_sec") or 0.0), now, now),
+    )
+    con.commit()
+    if result.get("tags_written") is False:
+        emit("log", component="eval", level="warn",
+             message=f"SongBench could not save its tags into the file: {result.get('tag_error') or 'unknown error'}")
+    row = con.execute("SELECT * FROM songbench_evaluations WHERE generation_id=?", (generation_id,)).fetchone()
+    emit("eval_complete", component="eval", level="info", generation_id=generation_id,
+         evaluation=_evaluation_payload(row))
+    return True
 
 
-def cmd_songbench(args: argparse.Namespace) -> int:
+def cmd_rate(args: argparse.Namespace) -> int:
+    """Set or clear the listener's 0-10 rating. An MP3 gets it as its ID3 POPM frame first;
+    the database is updated only after the file is. Prints one JSON object."""
+    score = None if args.clear else args.rating
+    try:
+        if score is not None:
+            score = validate_score(score)
+    except ValueError as error:
+        print(json.dumps({"error": str(error)}))
+        return 1
     con = connect(args.db)
     apply_migrations(con, Path(args.db).resolve(), CURRENT_SCHEMA_VERSION)
-    row = con.execute(
-        "SELECT id, output_file FROM generations WHERE id=?", (args.generation_id,)
-    ).fetchone()
-    audio_path = Path(args.audio_path).expanduser().resolve()
+    row = con.execute("SELECT output_file FROM generations WHERE id=?", (args.generation_id,)).fetchone()
     if row is None:
-        emit("eval_failed", component="eval", level="warn", generation_id=args.generation_id,
-             error="Generation not found", message="Generation not found")
+        print(json.dumps({"error": "Generation not found"}))
         return 2
-    recorded_path = Path(row["output_file"]).expanduser().resolve()
-    if audio_path != recorded_path:
-        emit("eval_failed", component="eval", level="warn", generation_id=args.generation_id,
-             error="Audio path does not match generation", message="Audio path does not match generation")
-        return 2
-    if not audio_path.is_file():
-        emit("eval_failed", component="eval", level="warn", generation_id=args.generation_id,
-             error="Audio file is missing", message="Audio file is missing")
-        return 2
-    return 0 if run_songbench_evaluation(con, int(row["id"]), audio_path) else 1
+    out = row["output_file"]
+    file_changed = False
+    if out and Path(out).suffix.lower() == ".mp3":
+        if not Path(out).is_file():
+            print(json.dumps({"error": f"Audio file is missing: {out}"}))
+            return 2
+        try:
+            file_changed = write_rating(out, score)
+        except Exception as error:  # noqa: BLE001 - reported to the app
+            print(json.dumps({"error": f"Could not write the rating into {Path(out).name}: {error}"}))
+            return 1
+    con.execute("UPDATE generations SET user_rating=? WHERE id=?", (score, args.generation_id))
+    con.commit()
+    print(json.dumps({"status": "ok", "rating": score, "file_changed": file_changed}))
+    return 0
 
 
-def report_songwriter_generation(con: sqlite3.Connection, generation_id: int) -> bool:
-    """POST one metadata-only completion; retain failure for the next worker start."""
+def cmd_record_evaluation(args: argparse.Namespace) -> int:
+    """Record a SongBench plugin result the app obtained outside the queue. Reads one JSON
+    object from stdin: {"result": {...}} or {"error": "..."}."""
+    con = connect(args.db)
+    apply_migrations(con, Path(args.db).resolve(), CURRENT_SCHEMA_VERSION)
+    row = con.execute("SELECT id, output_file FROM generations WHERE id=?", (args.generation_id,)).fetchone()
+    if row is None or not row["output_file"] or not Path(row["output_file"]).is_file():
+        message = "Generation not found" if row is None else "Audio file is missing"
+        emit("eval_failed", component="eval", level="warn", generation_id=args.generation_id,
+             error=message, message=message)
+        return 2
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        payload = {"error": "SongBench returned invalid output"}
+    ok = record_songbench_result(con, int(row["id"]), Path(row["output_file"]),
+                                 payload.get("result"), payload.get("error"))
+    if ok:
+        report_songwriter_generation(con, int(row["id"]))
+    return 0 if ok else 1
+
+
+_post_process_requests = itertools.count(1)
+
+
+def post_process(con: sqlite3.Connection, item: dict) -> bool:
+    """Hand a finished song to the app, which runs the installed plugins and replies on
+    stdin with their results. Returns False once the app has gone (stdin closed)."""
+    request = next(_post_process_requests)
+    generation_id = int(item["id"])
+    emit("post_process", component="worker", level="info", request=request,
+         generation_id=generation_id, output_file=item["output_file"])
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            emit("log", component="worker", level="warn",
+                 message="Plugin host closed; continuing without plugins")
+            return False
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(reply, dict) and reply.get("request") == request:
+            break
+    songbench = reply.get("songbench")
+    if isinstance(songbench, dict):
+        record_songbench_result(con, generation_id, Path(item["output_file"]),
+                                songbench.get("result"), songbench.get("error"))
+    return True
+
+
+def report_songwriter_generation(con: sqlite3.Connection, generation_id: int) -> str:
+    """POST one metadata-only completion. Returns "completed", "failed" (kept for retry at the
+    next worker start) or "unreachable" (Songwriter did not answer)."""
     row = con.execute(
         """SELECT g.*, j.params, e.status AS eval_status, e.melody, e.arrangement,
                   e.musicality, e.vocal, e.instrumental, e.mixing, e.structure,
@@ -2981,10 +2788,10 @@ def report_songwriter_generation(con: sqlite3.Connection, generation_id: int) ->
            WHERE g.id=?""",
         (generation_id,),
     ).fetchone()
-    if row is None or not row["songwriter_id"]:
-        return True
+    if row is None or not row["songwriter_id"] or row["songwriter_report_status"] == "completed":
+        return "completed"  # nothing to report, or already accepted (no re-POST on re-evaluation)
 
-    evaluation: dict[str, object]
+    evaluation: dict[str, object] | None
     if row["eval_status"] == "completed":
         evaluation = {
             "status": "completed",
@@ -2999,7 +2806,7 @@ def report_songwriter_generation(con: sqlite3.Connection, generation_id: int) ->
             },
             "overall": row["overall"],
         }
-    else:
+    elif row["eval_status"] == "failed":
         evaluation = {
             "status": "failed",
             "evaluator_version": row["evaluator_version"] or "songbench-reference-cpu-v1",
@@ -3007,8 +2814,16 @@ def report_songwriter_generation(con: sqlite3.Connection, generation_id: int) ->
             "error": (row["eval_error"] or "SongBench evaluation failed")[:240],
             "retryable": True,
         }
+    else:
+        evaluation = None  # SongBench is not installed or was not run
 
     params = json.loads(row["params"] or "{}")
+    # Rows before build 33 have no stored guidance; the job's own settings always do.
+    guidance = row["guidance"] if row["guidance"] is not None else params.get("guidance")
+    found = engine_for(row["model_id"] or "")
+    family_row = con.execute("SELECT family FROM models WHERE id = ?", (row["model_id"],)).fetchone()
+    model_family = family_row["family"] if family_row else (found[0] if found else "")
+    has_cot = "cot" in engine_controls(found[1] if found else {})
     payload = {
         "source": {"song_id": row["songwriter_id"], "song_revision": row["songwriter_revision"]},
         "client": {
@@ -3020,13 +2835,13 @@ def report_songwriter_generation(con: sqlite3.Connection, generation_id: int) ->
         "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(row["created_at"])),
         "generation": {
             "model_id": row["model_id"],
-            "model_family": "yue2" if "yue" in row["model_id"].lower() else "minimax_music3",
+            "model_family": model_family,
             "seed": row["seed"],
             "duration_requested_sec": row["duration"],
-            "duration_actual_sec": row["duration"],
+            "duration_actual_sec": row["audio_duration"],
             "steps": row["steps"],
-            "guidance": row["guidance"],
-            "cot_mode": params.get("cot") if "yue" in row["model_id"].lower() else None,
+            **({"guidance": float(guidance)} if guidance is not None else {}),
+            "cot_mode": params.get("cot") if has_cot else None,
             "output_format": row["format"],
             "elapsed_sec": row["elapsed_sec"],
         },
@@ -3046,38 +2861,50 @@ def report_songwriter_generation(con: sqlite3.Connection, generation_id: int) ->
             "Idempotency-Key": row["songwriter_generation_uuid"],
         },
     )
+    def failed(message: str) -> None:
+        con.execute(
+            "UPDATE generations SET songwriter_report_status='failed', songwriter_report_error=? WHERE id=?",
+            (message[:240], generation_id),
+        )
+        con.commit()
+        emit("log", component="worker", level="warn", message="Songwriter report deferred", detail=message[:240])
+
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             result = json.loads(response.read().decode("utf-8"))
-        con.execute(
-            """UPDATE generations SET songwriter_report_status='completed',
-                      songwriter_remote_generation_id=?, songwriter_report_error=NULL
-               WHERE id=?""",
-            (result.get("generation_id"), generation_id),
-        )
-        con.commit()
-        emit("log", component="worker", level="info", message="Reported generation to Songwriter",
-             detail=f"song={row['songwriter_id']} generation={generation_id}")
-        return True
-    except Exception as error:
-        message = (str(error).strip() or "Songwriter report failed")[:240]
-        con.execute(
-            "UPDATE generations SET songwriter_report_status='failed', songwriter_report_error=? WHERE id=?",
-            (message, generation_id),
-        )
-        con.commit()
-        emit("log", component="worker", level="warn", message="Songwriter report deferred", detail=message)
-        return False
+    except urllib.error.HTTPError as error:
+        # Keep str(error) first ("HTTP Error 404: Not Found"); retry selection matches on it.
+        body = error.read().decode("utf-8", "replace").strip()
+        failed(f"{error}; {body}" if body else str(error))
+        return "failed"
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        failed(str(error).strip() or "Songwriter report failed")
+        return "failed" if isinstance(error, ValueError) else "unreachable"
+    con.execute(
+        """UPDATE generations SET songwriter_report_status='completed',
+                  songwriter_remote_generation_id=?, songwriter_report_error=NULL
+           WHERE id=?""",
+        (result.get("generation_id"), generation_id),
+    )
+    con.commit()
+    emit("log", component="worker", level="info", message="Reported generation to Songwriter",
+         detail=f"song={row['songwriter_id']} generation={generation_id}")
+    return "completed"
 
 
 def retry_songwriter_reports(con: sqlite3.Connection) -> None:
+    """Resend up to 20 failed reports, oldest first. A song Songwriter no longer has (404)
+    is not retried; if Songwriter does not answer, the rest wait for the next worker start
+    instead of each waiting for its own timeout."""
     rows = con.execute(
         """SELECT id FROM generations
            WHERE songwriter_id IS NOT NULL AND songwriter_report_status='failed'
+             AND coalesce(songwriter_report_error, '') NOT LIKE 'HTTP Error 404%'
            ORDER BY created_at LIMIT 20"""
     ).fetchall()
     for row in rows:
-        report_songwriter_generation(con, int(row["id"]))
+        if report_songwriter_generation(con, int(row["id"])) == "unreachable":
+            break
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
@@ -3086,10 +2913,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
         OUTPUT_DIR = Path(args.output_dir).resolve()
 
     con = connect(args.db)
+    apply_migrations(con, args.db, target_version=CURRENT_SCHEMA_VERSION)
     seed_models(con)
 
-    wpath, mid, fam = resolve_model(con, args.model)
-    guidance = args.guidance if args.guidance is not None else (args.cfg_scale if args.cfg_scale is not None else (1.7 if fam == "minimax_music3" else 1.0))
+    wpath, mid, fam = resolve_model(con, args.model or default_model_id())
+    guidance = args.guidance if args.guidance is not None else args.cfg_scale
 
     caption = args.caption or (args.style or "Indie pop acoustic")
     generate_one(
@@ -3098,7 +2926,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         caption=caption,
         lyrics=args.lyrics or "",
         duration=args.duration,
-        steps=args.steps or (30 if fam == "minimax_music3" else 32),
+        steps=args.steps,
         guidance=guidance,
         seed=args.seed if args.seed is not None else secrets.randbelow(1_000_000_000),
         target_format=args.format,
@@ -3106,6 +2934,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         family=fam,
         cot=args.cot,
         abc_file=args.abc_file,
+        title=args.title,
     )
     return 0
 
@@ -3118,6 +2947,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
     apply_migrations(con, Path(args.db).resolve(), CURRENT_SCHEMA_VERSION)
     seed_models(con)
     retry_songwriter_reports(con)
+    # With --post-process the app runs the installed plugins (SongBench) after each song and
+    # replies on stdin; without it (command line) songs are generated without plugins.
+    plugin_host = bool(args.post_process)
     interrupted = con.execute(
         """UPDATE songbench_evaluations
            SET status='failed', error='Evaluation interrupted; retry available', updated_at=?
@@ -3166,25 +2998,33 @@ def cmd_worker(args: argparse.Namespace) -> int:
         params = json.loads(row["params"] or "{}")
         try:
             wpath, mid, fam = resolve_model(con, row["model_id"])
+            found = engine_for(mid)
+            manifest = found[1] if found else {}
+            cot = params.get("cot")
+            if cot is None and "cot" in engine_controls(manifest):
+                cot = control_default(manifest, "cot")
             item = generate_one(
                 con,
                 model_path=wpath,
                 caption=row["caption"],
                 lyrics=row["lyrics"] or "",
                 duration=float(params.get("duration", 60.0)),
-                steps=int(params.get("steps", 30 if fam == "minimax_music3" else 32)),
-                guidance=float(params.get("guidance", 1.7 if fam == "minimax_music3" else 1.0)),
+                steps=params.get("steps"),
+                guidance=params.get("guidance"),
                 seed=int(row["seed"] or 0),
                 target_format=str(params.get("format", "mp3")),
                 model_id=mid,
                 family=fam,
-                cot=str(params.get("cot", "full")),
+                cot=str(cot or ""),
                 abc_file=params.get("abc_file"),
+                extra_options=params.get("options") if isinstance(params.get("options"), dict) else None,
                 prompt_id=row["prompt_id"],
                 job_id=row["id"],
                 index=done + 1,
                 total=1,
-                title=params.get("songwriter_title"),
+                title=params.get("songwriter_title") or params.get("title"),
+                genre=params.get("genre"),
+                subgenre=params.get("subgenre"),
             )
             songwriter_id = params.get("songwriter_id")
             if songwriter_id:
@@ -3196,7 +3036,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
                      str(uuid.uuid4()), int(item["id"])),
                 )
                 con.commit()
-            run_songbench_evaluation(con, int(item["id"]), Path(item["output_file"]))
+            if plugin_host:
+                plugin_host = post_process(con, item)
             report_songwriter_generation(con, int(item["id"]))
             done += 1
         except Exception as e:
@@ -3257,21 +3098,88 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         analyzed_at = row["analyzed_at"]
         if analyzed_at is not None and mtime <= analyzed_at + 1e-6:
             continue   # DB already current with the file
+        seconds = measure_audio_seconds(out)
         tags = read_audio_tags(out)
         if not tags:
             # No tags to merge; still mark reconciled so we don't re-scan each time.
-            con.execute("UPDATE generations SET analyzed_at=? WHERE id=?", (mtime, row["id"]))
+            con.execute(
+                "UPDATE generations SET analyzed_at=?, audio_duration=COALESCE(?, audio_duration) WHERE id=?",
+                (mtime, seconds, row["id"]),
+            )
             updated += 1
             continue
         # Flatten groups into one analysis dict (dsp/norm/sb/gen/target already nested).
         con.execute(
-            "UPDATE generations SET analysis=?, analyzed_at=? WHERE id=?",
-            (json.dumps(tags, default=str), mtime, row["id"]),
+            "UPDATE generations SET analysis=?, analyzed_at=?, "
+            "audio_duration=COALESCE(?, audio_duration) WHERE id=?",
+            (json.dumps(tags, default=str), mtime, seconds, row["id"]),
         )
         updated += 1
     con.commit()
     print(json.dumps({"status": "ok", "scanned": len(rows), "updated": updated, "missing": missing}))
     return 0
+
+
+def cmd_retag(args: argparse.Namespace) -> int:
+    """Rewrite identity, provenance and genre tags on existing generations from the DB,
+    fixing files that older builds tagged "MusicStudio" or left without a genre. Audio and
+    all other tags are kept. Prints a JSON summary."""
+    con = connect(args.db)
+    apply_migrations(con, Path(args.db).resolve(), CURRENT_SCHEMA_VERSION)
+    known = catalog_spellings(con)
+    rows = con.execute(
+        "SELECT id, job_id, model_id, seed, title, take_number, caption, sidecar_file, "
+        "output_file, created_at FROM generations ORDER BY created_at"
+    ).fetchall()
+    updated = failed = missing = no_genre = 0
+    songwriter_down = False
+    for row in rows:
+        out = row["output_file"]
+        if not out or not os.path.exists(out):
+            missing += 1
+            continue
+        meta = read_audio_tags(out)
+        title = row["title"] or meta.get("title") or "Untitled"
+        meta["title"] = title
+        meta.update(identity_tags(con, row["model_id"], row["seed"], title, row["take_number"]))
+        if row["created_at"]:
+            meta["year"] = time.strftime("%Y", time.localtime(row["created_at"]))
+        prov = job_provenance(con, row["job_id"])
+        found = engine_for(row["model_id"] or "")
+        manifest = found[1] if found else {}
+        tagline = _engine_block(manifest).get("prompt_format") == "tagline"
+        gen = {k: v for k, v in (meta.get("gen") or {}).items() if k != "generation_params"}
+        gen.update({k: v for k, v in {
+            "model": row["model_id"], "seed": row["seed"],
+            "cot": prov.get("cot") if "cot" in engine_controls(manifest) else None,
+            "style": caption_to_style(row["caption"] or "") if tagline else None,
+            "abc_score": _read_text(row["sidecar_file"]),
+            "batch_id": prov.get("batch_id"),
+            "songwriter_id": prov.get("songwriter_id"),
+            "songwriter_revision": prov.get("songwriter_revision"),
+        }.items() if v not in (None, "")})
+        meta["gen"] = gen
+        # Requested genre: the job, else Songwriter, else the genre named in the prompt.
+        req = (prov.get("genre") or "", prov.get("subgenre") or "")
+        if not req[0] and prov.get("songwriter_id") and not songwriter_down:
+            found = songwriter_genres(prov.get("songwriter_id"), prov.get("songwriter_revision"))
+            songwriter_down = found is None
+            req = found or req
+        if not req[0]:
+            req = genre_from_caption(row["caption"], known)
+        meta["genre"] = id3_genres(*req)
+        if req[0]:
+            meta["target"] = {**(meta.get("target") or {}), "genre": req[0], "subgenre": req[1]}
+        else:
+            no_genre += 1  # no job, Songwriter or prompt genre
+        if tag_audio_file(out, meta):
+            updated += 1
+        else:
+            failed += 1
+    print(json.dumps({"status": "ok" if not failed else "partial", "scanned": len(rows),
+                      "updated": updated, "failed": failed, "missing": missing,
+                      "no_genre": no_genre}))
+    return 0 if not failed else 1
 
 
 def render_spectrogram(audio_path: Path, out_png: Path, *, width: int = 900, height: int = 320) -> Path:
@@ -3709,6 +3617,48 @@ def cmd_master(args: argparse.Namespace) -> int:
     print(json.dumps(res, indent=2))
     return 0
 
+def cmd_rename_outputs(args: argparse.Namespace) -> int:
+    """Preview library renames by default; applying backs up the database first."""
+    db_path = Path(args.db).expanduser().resolve()
+    if not db_path.is_file():
+        print(json.dumps({"status": "error", "error": f"Database not found: {db_path}"}))
+        return 1
+    con = None
+    try:
+        if args.recover:
+            con = connect(db_path)
+            with contextlib.redirect_stdout(sys.stderr):
+                apply_migrations(con, db_path, target_version=CURRENT_SCHEMA_VERSION)
+            print(json.dumps(recover_rename_journals(con, db_path.parent), indent=2))
+            return 0
+        if args.apply:
+            con = connect(db_path)
+            with contextlib.redirect_stdout(sys.stderr):
+                apply_migrations(con, db_path, target_version=CURRENT_SCHEMA_VERSION)
+                backup = backup_database(db_path, get_schema_version(con))
+            result = rename_library_outputs(con, apply=True)
+            result["backup"] = str(backup)
+        else:
+            con = sqlite3.connect(":memory:")
+            con.row_factory = sqlite3.Row
+            source = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+            try:
+                source.backup(con)
+            finally:
+                source.close()
+            with contextlib.redirect_stdout(sys.stderr):
+                apply_migrations(con, None, target_version=CURRENT_SCHEMA_VERSION)
+            result = rename_library_outputs(con, apply=False)
+        print(json.dumps(result, indent=2))
+        return 0
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+        print(json.dumps({"status": "error", "error": str(error)}))
+        return 1
+    finally:
+        if con is not None:
+            con.close()
+
+
 # ===========================================================================
 # Argument Parser
 # ===========================================================================
@@ -3739,9 +3689,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_schema.add_argument("--backup", action="store_true", help="Backup database without migrating")
     p_schema.set_defaults(func=cmd_schema)
 
+    p_rename = sub.add_parser("rename-outputs", help="Preview title.take filenames for existing recordings")
+    p_rename.add_argument("--apply", action="store_true", help="Back up the database and apply file/path renames")
+    p_rename.add_argument("--recover", action="store_true", help="Only finish or undo interrupted renames; print unresolved records as JSON")
+    p_rename.set_defaults(func=cmd_rename_outputs)
+
     # generate
     p_gen = sub.add_parser("generate")
-    p_gen.add_argument("--model", default="minimax_music3:MiniMax-Music3-mxfp8")
+    p_gen.add_argument("--model", default=None, help="Model id (default: recommended variant of the lowest-order engine)")
+    p_gen.add_argument("--title", default=None, help="Song title used for filenames and audio tags")
     p_gen.add_argument("--caption", default="")
     p_gen.add_argument("--style", default="")
     p_gen.add_argument("--lyrics", default="")
@@ -3757,13 +3713,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     # worker
     p_worker = sub.add_parser("worker")
+    p_worker.add_argument("--post-process", action="store_true",
+                          help="After each song, emit post_process and wait for the plugin results on stdin")
     p_worker.set_defaults(func=cmd_worker)
 
-    # SongBench retry/manual verification
-    p_songbench = sub.add_parser("songbench", help="Evaluate one committed generation")
-    p_songbench.add_argument("audio_path", help="Generation audio path")
-    p_songbench.add_argument("--generation-id", type=int, required=True)
-    p_songbench.set_defaults(func=cmd_songbench)
+    # Record a SongBench plugin result obtained outside the queue (the app's Eval button)
+    p_record = sub.add_parser("record-evaluation", help="Store a SongBench plugin result read from stdin")
+    p_record.add_argument("--generation-id", type=int, required=True)
+    p_record.set_defaults(func=cmd_record_evaluation)
+
+    # The listener's 0-10 rating (MP3: ID3 POPM frame, then the database)
+    p_rate = sub.add_parser("rate", help="Set or clear a generation's 0-10 user rating")
+    p_rate.add_argument("--generation-id", type=int, required=True)
+    rating = p_rate.add_mutually_exclusive_group(required=True)
+    rating.add_argument("--rating", type=float, help="0.0 to 10.0 in steps of 0.1")
+    rating.add_argument("--clear", action="store_true", help="Remove the rating (Unrated)")
+    p_rate.set_defaults(func=cmd_rate)
 
     # convert
     p_conv = sub.add_parser("convert")
@@ -3789,6 +3754,10 @@ def build_parser() -> argparse.ArgumentParser:
     # reconcile (DB<->file mtime-gated sync)
     p_rec = sub.add_parser("reconcile", help="Re-read file tags into DB where the file is newer")
     p_rec.set_defaults(func=cmd_reconcile)
+
+    # retag (rewrite identity/provenance tags on existing files)
+    p_retag = sub.add_parser("retag", help="Rewrite artist/album/provenance tags on existing generations")
+    p_retag.set_defaults(func=cmd_retag)
 
     # effect (load an external VST3/AU plugin via pedalboard)
     p_fx = sub.add_parser("effect", help="Load a VST3/AU plugin and process audio through it")
@@ -3838,14 +3807,14 @@ def build_parser() -> argparse.ArgumentParser:
     # render (FR-011)
     p_ren = sub.add_parser("render", help="Render prompt text for a specific model")
     p_ren.add_argument("--prompt-slug", required=True, help="Prompt slug to render")
-    p_ren.add_argument("--model", default="minimax_music3:MiniMax-Music3-mxfp8", help="Model ID")
+    p_ren.add_argument("--model", default=None, help="Model id (default: recommended variant of the lowest-order engine)")
     p_ren.set_defaults(func=cmd_render)
     # estimate (FR-008)
     p_est = sub.add_parser("estimate", help="Compute phase-aware ETA prediction")
-    p_est.add_argument("--model", default="minimax_music3:MiniMax-Music3-mxfp8", help="Target model ID")
+    p_est.add_argument("--model", default=None, help="Model id (default: recommended variant of the lowest-order engine)")
     p_est.add_argument("--duration", type=float, default=60.0, help="Target duration in seconds")
     p_est.add_argument("--steps", type=int, default=None, help="Generation steps")
-    p_est.add_argument("--cot", default="full", choices=["full", "melody", "off"], help="YuE2 CoT mode")
+    p_est.add_argument("--cot", default="full", choices=["full", "melody", "off"], help="Accepted for compatibility; the estimate does not use it")
     p_est.set_defaults(func=cmd_estimate)
     return p
 

@@ -95,20 +95,33 @@ public final class SongwriterAPI {
     public func songs(allRevisions: Bool = false) async throws -> [SongwriterSongSummary] {
         guard Self.isEnabled else { throw SongwriterAPIError.disabled }
         let root = try Self.validatedBaseURL(Self.configuredBaseURL)
-        let query = [
-            URLQueryItem(name: "status", value: "all"),
-            URLQueryItem(name: "limit", value: "100")
-        ]
         // Takes are grouped server-side via take_group; the old all_revisions flag is a
         // no-op and no longer sent.
         _ = allRevisions
-        var summaries = try await get(
-            "v1/songs",
-            queryItems: query,
-            baseURL: root,
-            token: Self.configuredToken,
-            as: SongwriterSongList.self
-        ).songs
+        // Follow next_cursor until the server reports the last page. The server caps each
+        // page at 100, so a large library takes several requests.
+        var summaries: [SongwriterSongSummary] = []
+        var seenCursors = Set<String>()
+        var cursor: String?
+        repeat {
+            var query = [
+                URLQueryItem(name: "status", value: "all"),
+                URLQueryItem(name: "limit", value: "100")
+            ]
+            if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
+            let page = try await get(
+                "v1/songs",
+                queryItems: query,
+                baseURL: root,
+                token: Self.configuredToken,
+                as: SongwriterSongList.self
+            )
+            summaries.append(contentsOf: page.songs)
+            cursor = page.songs.isEmpty ? nil : page.next_cursor
+            if let next = cursor, !seenCursors.insert(next).inserted {
+                throw SongwriterAPIError.invalidResponse   // a repeated cursor would loop forever
+            }
+        } while cursor != nil
         let missingIds = summaries.filter { $0.created_at == nil }.map(\.id)
         if !missingIds.isEmpty {
             let createdById = await withTaskGroup(of: (String, String?).self) { group in

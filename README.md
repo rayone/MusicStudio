@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/icon.png" width="128" height="128" alt="MusicStudio app icon: a purple-to-cyan waveform with gold sparkles">
+  <img src="docs/images/icon.png" width="128" height="128" alt="MusicStudio app icon: a glowing cyan, blue and magenta waveform ribbon on a dark Tokyo Night background">
 </p>
 
 <h1 align="center">MusicStudio</h1>
@@ -30,7 +30,7 @@ MusicStudio turns a style description plus lyrics into a finished, mastered, tag
 
 Around the models it gives you:
 
-- **A style library of >1000 presets** with two search modes: AI Search (semantic, on-device embeddings), which is the default, and exact keyword Text Match. Filter by key, scale, vocal, meter, register and language.
+- **A style library of >1000 presets** with one search: presets containing your words come first (title, then style, then description), followed by related presets found by meaning with on-device embeddings. Filter by key, scale, vocal, meter, register and language.
 - **A lyrics editor** with one-click structure tags (`[Verse]`, `[Chorus]`, …) and a live token budget.
 - **An ABC score editor** for YuE2's symbolic planning ("CoT mode"). It only appears when the selected mode actually uses a score.
 - **A persistent render queue** with batches, seed locking, pause/resume and ETAs calibrated from your own past renders.
@@ -87,7 +87,7 @@ cd MusicStudio
 ## Your first song in 60 seconds
 
 1. **Pick a model** from the header dropdown. If you're unsure, start with YuE2-3B 8bit on 24 GB Macs or MiniMax mxfp8 on 32 GB+.
-2. **Find a style.** Type a vibe in the search bar, such as "dark cyberpunk synth" or "sad piano ballad". AI Search finds presets by meaning, not exact words. Click one to load its prompt.
+2. **Find a style.** Type a vibe in the search bar, such as "dark cyberpunk synth" or "sad piano ballad". Presets containing your words come first, then related presets with a similar sound. Click one to load its prompt.
 3. **Add lyrics** in the Lyrics panel and use the tag buttons for structure, or tick **Instrumental**.
 4. **Set length and quality.** Use Duration (10–360 s) and Steps (more is slower and usually cleaner). The defaults are tuned per model.
 5. Press **⌘↩ (Add to Queue)**. Watch progress in the header ETA. Press **⌘K** to see the live engine console.

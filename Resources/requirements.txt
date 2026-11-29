@@ -1,4 +1,4 @@
-# MusicStudio Python engine dependencies (Python 3.12, Apple Silicon / MLX).
+# MusicStudio Python engine dependencies (Python 3.14.7, Apple Silicon / MLX).
 # Installed by SetupManager.runBootstrap() via `uv pip install -r requirements.txt`
 # on first run. Pins resolved against PyPI on 2026-09-22.
 mlx==0.32.2

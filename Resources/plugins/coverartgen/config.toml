@@ -1,0 +1,252 @@
+# CoverArtGen settings, read on every job.
+#
+# To customise without losing changes on update, copy this file into the plugin's data
+# folder (PLUGIN_DATA/config.toml, for example ~/.MusicStudio/plugins/coverartgen/data/).
+# That copy is used instead of this one.
+#
+# Placeholders in `template`, filled from the audio file's own tags:
+#   [art_style]  one style from `families`, picked as described below
+#   [title]      title (ID3 TIT2); "Untitled" and trailing version numbers removed
+#   [album]      album (TALB); left out when it repeats the title
+#   [genre]      genres (TCON)
+#   [style]      sub-genre (TXXX STYLE or TARGET_SUBGENRE); left out when it repeats a genre
+#   [mood]       mood (TXXX MOOD or DSP_MOOD_DESCRIPTOR)
+#   [comments]   comment (COMM) with tempo, key and production notes removed
+# A line is left out when any placeholder on it has no value in the file. Keep one
+# placeholder per line so the rest of the prompt survives missing tags.
+# Write sentences, not "Label: value" lines: the model letters labelled values onto the image.
+#
+# How [art_style] is picked:
+#   1. Each family has `match` keywords for genres and styles, `mood` words for the mood
+#      tag (energetic, moderate, mellow, bright, warm, dark) and optional `scene` words for
+#      the comment. Whole words, case-insensitive.
+#   2. A family scores 2 per `match` keyword found in the genre or style, 1 per `mood`
+#      word found in the mood, and 1 per `match` or `scene` word found in the comment
+#      (after tempo, key and production notes are removed, as for [comments]).
+#   3. A family is chosen with a chance proportional to its score, so the best match is
+#      most likely but other matching families also appear. With no match at all, every
+#      family has the same chance.
+#   4. One style in that family is chosen. Both choices come from a hash of the title,
+#      album, genre and seed: the same song and seed always get the same style, and a new
+#      seed usually gets another one.
+#
+# Describe art styles by light, colour, shape and medium. Words such as "sign",
+# "billboard", "street" or "no ..." make the model draw lettering.
+
+template = """
+A square illustration in [art_style], filling the whole image edge to edge with no border, canvas, frame or photographed artwork.
+It shows one scene inspired by the idea of [title].
+The album [album] adds context to the scene.
+The scene follows this description: [comments]
+Its colour, light and movement carry the energy of [genre].
+It leans towards [style].
+The overall mood is [mood].
+If the description is abstract, its character becomes shape and texture.
+The subject is a landscape, sky, weather, water, creature or still life of natural objects, with a person only when the description names one.
+Give the artwork one clear focal point that remains recognisable at thumbnail size.
+Fill the frame and leave the artwork free of lettering.
+"""
+
+# Longest track-notes text passed to the model, in characters.
+max_comment_chars = 600
+
+# Every drawing is checked for lettering with macOS text recognition. A drawing with text
+# is drawn again with the next seed, up to this many times. If every attempt has text,
+# the file is left unchanged and the result says so ("cover_written": false, with the
+# words found in "lettering").
+lettering_attempts = 4
+# Recognised text below this confidence (0-1) is ignored.
+lettering_min_confidence = 0.5
+
+# Every drawing is also classified with macOS image recognition. A drawing in which a
+# musical instrument (piano, keyboard, guitar, drums, strings, brass) scores above this
+# confidence (0-1) is drawn again with the next seed, like a drawing with text. A small
+# or background instrument scores low and stays; 0.5 redraws covers built around one.
+instrument_max_confidence = 0.5
+
+[families.studio]
+match = ["rock", "metal", "hip-hop", "rap", "trap", "edm", "dance", "anime", "j-pop", "k-pop", "dance pop"]
+mood = ["energetic", "bright"]
+scene = ["action", "heroic", "battle", "epic", "adventure"]
+styles = [
+  "Ufotable-inspired cinematic anime with precise cel shading, layered atmospheric light and sharply defined silhouettes",
+  "Studio Ghibli-inspired hand-painted anime with soft gouache colour, organic contours and richly observed background detail",
+  "Kyoto Animation-inspired anime with delicate linework, nuanced reflected light and carefully painted surfaces",
+  "Studio Trigger-inspired graphic anime with angular silhouettes, hard shadow shapes and bold changes of scale",
+  "Science SARU-inspired experimental anime with elastic contours, simplified forms and expressive flat colour",
+  "Studio 4°C-inspired mixed-media anime with unconventional framing, textured paint and freely distorted perspective",
+  "Anime in the tradition of Akira with meticulous hand-inked detail, restrained cel colour and dense spatial depth",
+  "Cowboy Bebop-inspired anime with dry ink contours, muted cel paint and film-noir framing",
+  "Samurai Champloo-inspired anime with brush-calligraphic movement, offbeat cropping and rhythmic graphic shapes",
+  "Redline-inspired anime with heavy black contours, extreme foreshortening and sweeping ribbons of highlight",
+]
+
+[families.decades]
+match = ["retro", "city pop", "synthwave", "disco", "funk", "soul", "r&b", "jazz", "oldies", "80s", "90s"]
+mood = ["warm", "moderate"]
+scene = ["nostalgic", "vintage", "retro", "classic", "groovy"]
+styles = [
+  "1950s theatrical anime with rounded painted forms, soft contour lines and carefully staged layers",
+  "1960s limited-animation anime with economical outlines, broad colour fields and striking silhouette poses",
+  "1970s television cel anime with warm analogue colour, visible ink contours and simple two-tone shadows",
+  "1970s theatrical anime with richly painted backgrounds, shallow multiplane layers and gently faded cel pigments",
+  "1980s high-budget OVA anime with intricate mechanical draftsmanship, hard-edged reflections and deep painted shadows",
+  "1980s pastel commercial anime with airy brushwork, clean cel contours and translucent airbrush gradients",
+  "1990s television cel anime with tapered ink lines, jewel-tone shadows and subtle photographed-cel grain",
+  "1990s theatrical anime with painstaking background painting, realistic perspective and fine 35 mm film texture",
+  "Early-2000s digital anime with fine uniform outlines, polished colour gradients and pinpoint highlights",
+  "Contemporary limited-palette anime with crisp silhouettes, selective detail and carefully separated tonal values",
+]
+
+[families.ink]
+match = ["hip-hop", "rap", "rock", "punk", "metal", "grunge", "industrial", "noir", "aggressive", "drill"]
+mood = ["dark", "energetic"]
+scene = ["gritty", "raw", "urban", "defiant", "rebellious"]
+styles = [
+  "Black-and-white manga in India ink with decisive brush blacks, white cutouts and expressive line-weight changes",
+  "Fine dip-pen manga with tapered G-pen strokes, intricate crosshatching and small untouched highlights",
+  "Screentone manga with layered dot patterns, clean white silhouettes and strong tonal separation",
+  "Woodcut-inspired manga with carved white marks, irregular black masses and coarse directional grain",
+  "Scratchboard anime illustration with fine white incisions drawn out of deep black",
+  "Graphite manga with soft construction lines, silvery midtones and sharply resolved focal detail",
+  "Charcoal anime drawing with broad smudged values, rubbed highlights and a few crisp ink accents",
+  "Ballpoint manga with overlapping blue-ink hatching, varied pressure and visible hand-drawn texture",
+  "Brush-marker manga with feathered ink edges, broad marker fills and slivers of bare paper",
+  "Sparse contour-line anime with long unbroken strokes, open paper and a single spot colour",
+]
+
+[families.painted]
+match = ["folk", "acoustic", "indie", "singer-songwriter", "ballad", "piano", "classical", "country", "soul"]
+mood = ["warm", "mellow"]
+scene = ["gentle", "tender", "intimate", "heartfelt", "pastoral"]
+styles = [
+  "Watercolour anime with wet-on-wet blooms, visible paper grain and fine dry-brush contours",
+  "Opaque gouache anime with matte pigment, deliberate brush edges and interlocking painted shapes",
+  "Oil-painted anime with visible bristle marks, layered glazes and softly blended transitions",
+  "Tempera anime illustration with fine short strokes, luminous matte surfaces and carefully built tonal layers",
+  "Coloured-pencil anime with overlapping pigment strokes, soft paper tooth and selectively sharpened edges",
+  "Pastel anime illustration with powdery colour transitions, broken contours and textured shadow masses",
+  "Wax-crayon anime with thick pigment marks, rough paper showing through and simplified forms",
+  "Alcohol-marker anime with transparent overlapping colour bands, clean ink contours and paper-white highlights",
+  "Ink-wash anime with diluted black gradients, bleeding edges and an economical use of colour",
+  "Acrylic anime illustration with flat opaque layers, palette-knife edges and bold blocks of light",
+]
+
+[families.japanese]
+match = ["meditative", "zen", "ambient", "traditional", "world", "enka", "folk", "new age"]
+mood = ["mellow"]
+scene = ["meditative", "serene", "peaceful", "spiritual", "tranquil"]
+styles = [
+  "Ukiyo-e-inspired anime with carved contour lines, flattened depth and softly graded woodblock colour",
+  "Shin-hanga-inspired anime with precise woodblock registration, layered colour and delicate tonal gradation",
+  "Sumi-e-inspired anime with gestural black brushwork, diluted ink washes and generous unpainted space",
+  "Rinpa-inspired anime with flowing decorative contours, mineral-pigment colour and restrained gold-leaf accents",
+  "Nihonga-inspired anime with fine mineral texture, delicate outlines and softly layered matte pigments",
+  "Chiyogami-inspired anime with contrasting printed-paper patterns shaped into clean silhouettes",
+  "Kirie paper-cut anime with connected cutout silhouettes, intricate apertures and crisp negative space",
+  "Chigiri-e torn-paper anime with feathered washi edges, overlapping fibres and soft handmade contours",
+  "Etegami-inspired anime with spontaneous brush outlines, uneven watercolour washes and expressive blank space",
+  "Byobu screen-painting-inspired anime with asymmetrical balance, broad metallic grounds and shapes spanning subtle panel folds",
+]
+
+[families.print]
+match = ["indie", "lo-fi", "punk", "alternative", "garage", "house", "techno", "post-punk", "shoegaze", "electropop"]
+mood = ["moderate"]
+scene = ["underground", "diy", "lo-fi", "scrappy", "garage"]
+styles = [
+  "Two-colour risograph anime with coarse halftones, translucent overprinting and slight ink misregistration",
+  "Three-ink screenprint anime with opaque flat colour, strong silhouettes and visible stencil edges",
+  "Linocut anime with broad carved marks, irregular ink coverage and bold complementary colour",
+  "Lithographic anime poster illustration with greasy pencil textures, softened edges and layered stone-print tones",
+  "Letterpress-inspired anime with impressed paper texture, sparse ink coverage and sharply bounded shapes",
+  "Cyanotype anime illustration with rich Prussian blue, exposed-paper whites and soft photographic edges",
+  "Etching-inspired anime with fine bitten lines, closely hatched shadows and pale plate-tone texture",
+  "Mezzotint anime with velvety blacks, grain-built midtones and highlights burnished into view",
+  "Stippled anime illustration with tonal depth built from hand-placed dots and broad areas of clear paper",
+  "Newsprint manga with coarse rosette halftones, absorbent paper and a limited four-colour press palette",
+]
+
+[families.animation]
+match = ["soundtrack", "score", "cinematic", "orchestral", "dream", "experimental", "children", "fantasy", "musical"]
+mood = ["bright"]
+scene = ["whimsical", "fairytale", "magical", "playful", "storybook"]
+styles = [
+  "Paper-theatre anime with layered cut-paper planes, shallow cast shadows and tactile painted surfaces",
+  "Multiplane cel anime with separated foreground and background plates, painted depth and crisp focal silhouettes",
+  "RotScope-inspired anime with naturalistic proportions, traced contour variation and softly posterised movement",
+  "Animation keyframe art with confident graphite arcs, selective construction marks and a few coloured shadow guides",
+  "Anime colour-script painting with broad value masses, abbreviated detail and one decisive lighting idea",
+  "Anime background-board painting with broad gouache underpainting and fine detail concentrated at the focal point",
+  "Paint-on-glass anime with luminous translucent smears, soft drifting edges and visible pigment trails",
+  "Sand-animation-inspired anime with granular silhouettes, finger-drawn contours and light shining through thin areas",
+  "Silhouette-film anime with articulated cutout shapes, backlit colour planes and intricate profile edges",
+  "Stop-motion-inspired anime diorama with hand-painted miniature surfaces, shallow focus and tactile scale cues",
+]
+
+[families.movements]
+match = ["jazz", "classical", "experimental", "avant-garde", "darkwave", "art pop", "progressive", "minimal", "baroque", "swing"]
+mood = ["moderate"]
+scene = ["abstract", "surreal", "avant-garde", "geometric", "elegant"]
+styles = [
+  "Art Nouveau anime with flowing whiplash contours, graceful asymmetry and interwoven decorative shapes",
+  "Art Deco anime with stepped geometry, streamlined silhouettes and selective metallic highlights",
+  "Bauhaus-inspired anime with geometric reduction, measured spacing and a disciplined primary-colour palette",
+  "Constructivist anime with steep diagonals, dramatic scale contrasts and hard-edged overlapping colour planes",
+  "Cubist anime illustration with overlapping viewpoints, faceted planes and a clearly readable central silhouette",
+  "Expressionist anime with angular distortion, rough brush edges and colour driven by the track's mood",
+  "Impressionist anime with broken brush colour, shifting light and edges that dissolve into the surroundings",
+  "Pointillist anime with contrasting dots of pigment that merge into coherent forms at thumbnail size",
+  "Fauvist anime with expressive non-naturalistic colour, simplified modelling and broad visible brushwork",
+  "Minimalist anime with a single dominant silhouette, expansive negative space and two carefully balanced colours",
+]
+
+[families.digital]
+match = ["electronic", "chiptune", "edm", "techno", "synthwave", "trance", "house", "glitch", "industrial", "dubstep", "electro", "vaporwave"]
+mood = ["energetic"]
+scene = ["glitch", "pixel", "digital", "video game", "arcade"]
+styles = [
+  "16-bit pixel-art anime with hand-placed clusters, stepped highlights and a tightly controlled sprite palette",
+  "PC-98-inspired anime with fine pixel contours, ordered dithering and a carefully composed sixteen-colour palette",
+  "One-bit pixel manga with pure black and white, patterned dithering and immediately readable silhouettes",
+  "Isometric anime illustration with parallel projection, crisp spatial layering and precise miniature detail",
+  "Low-poly cel-shaded anime with faceted geometry, flat polygon shadows and selective contour lines",
+  "Vector anime illustration with smooth Bézier curves, perfectly flat fills and clean overlapping shapes",
+  "Wireframe-overlay anime with selectively exposed construction geometry over solid cel-shaded forms",
+  "Glitch-print anime with narrow bands of displaced colour and a sharply readable undistorted focal point",
+  "CRT-display anime with phosphor bloom, fine scanlines and colour edges softened by an analogue screen",
+  "Thermal-print anime with grainy monochrome gradients, stippled shadows and uneven heat-transfer texture",
+]
+
+[families.light]
+match = ["trance", "dream", "darkwave", "noir", "r&b", "ambient", "cinematic", "moody", "ethereal", "dark pop"]
+mood = ["dark", "bright"]
+scene = ["ethereal", "atmospheric", "haunting", "melancholic", "luminous", "moody"]
+styles = [
+  "Anamorphic cinematic anime with compressed depth, selective horizontal light streaks and strong foreground framing",
+  "Telephoto anime illustration with compressed spatial layers, overlapping forms and a tightly isolated focal point",
+  "Wide-angle anime illustration with exaggerated near-to-far scale, curved perspective and a strong visual anchor",
+  "Shallow-focus anime with one crisply inked focal plane and soft painterly shapes dissolving behind it",
+  "Backlit cel anime with thin rim highlights, simplified interior shadows and translucent edge colour",
+  "Chiaroscuro anime with a single directional light, broad shadow masses and carefully rationed highlights",
+  "High-key anime illustration with luminous pale values, delicate coloured contours and soft low-contrast shadows",
+  "Tonal anime illustration in one hue with depth built through value, edge sharpness and faint atmospheric layers",
+  "Duotone photographic anime with fine film grain, two interlocking ink colours and luminous paper highlights",
+  "Double-exposure anime illustration with one strong outer silhouette containing a second image drawn from the track's metadata",
+]
+
+[families.cyberpunk]
+match = ["synthwave", "synth-pop", "synthpop", "retrowave", "outrun", "darkwave", "cyberpunk", "vaporwave", "electro", "electropop", "futurepop", "industrial"]
+mood = ["dark", "energetic"]
+scene = ["neon", "futuristic", "cyber", "dystopian", "retro-futuristic", "chrome", "holographic", "night", "late-night", "nocturnal", "80s"]
+styles = [
+  "Cyberpunk anime with neon rim light, rain-soaked reflections, holographic glow and towering silhouettes",
+  "Synthwave anime with a chrome horizon grid, a magenta-to-cyan sunset gradient and glowing outlines",
+  "Neon-noir anime with wet reflective surfaces, deep violet shadows and electric cyan highlights",
+  "Retrowave anime with a glowing striped sun, palm silhouettes and a purple haze over a mirrored sea",
+  "Ghost in the Shell-inspired cyberpunk anime with cool teal light, translucent holographic layers and precise cybernetic detail",
+  "Bubblegum Crisis-inspired 1980s cyberpunk OVA anime with chrome armour, hot-pink rim light and airbrushed glow",
+  "Holographic cyberpunk anime with iridescent prism light, translucent overlapping planes and soft chromatic aberration",
+  "Vaporwave anime with pastel pink and teal gradients, chrome and marble forms and a soft analogue bloom",
+  "Night-drive outrun anime with long streaks of tail-light colour, a glowing horizon and a deep indigo sky",
+  "Tech-noir anime with smoky amber and blue light, drifting rain and monumental silhouettes",
+]

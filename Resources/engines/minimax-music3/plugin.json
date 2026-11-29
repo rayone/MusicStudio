@@ -1,0 +1,64 @@
+{
+  "id": "minimax-music3",
+  "name": "MiniMax Music 3",
+  "version": "1.0.0",
+  "protocol": 1,
+  "description": "MiniMax Music 3 song generation on this Mac: writes the song as audio tokens, then renders it in chunks.",
+  "capabilities": ["music.generate"],
+  "run": ["venv/bin/python3", "src/plugin.py", "serve"],
+  "python": "3.14.7",
+  "platform": {"os": "macos", "arch": "arm64", "min_os": "14.0"},
+  "license": {
+    "name": "MiniMax-Music3 Community License",
+    "file": "LICENSE.txt",
+    "commercial_use": true,
+    "summary": "Commercial use allowed: products must show \u201cMiniMax-Music3\u201d, and yearly revenue over US$20 million needs MiniMax's written approval."
+  },
+  "models": [
+    {"repo": "mlx-community/MiniMax-Music3-bf16", "revision": "83a5f2d365673689df5c8f36e21e108751fd92ea", "bytes": 28517591658},
+    {"repo": "mlx-community/MiniMax-Music3-mxfp8", "revision": "d00a12c3c7f80eb66379dd02dd0f30ed0ce2d96e", "bytes": 13868680513}
+  ],
+  "memory_estimate_bytes": 34000000000,
+  "engine": {
+    "family": "minimax_music3",
+    "display_name": "MiniMax Music 3",
+    "description": "Writes the song as audio tokens, then renders it in chunks",
+    "icon": "waveform.path.ecg",
+    "accent": "blue",
+    "order": 10,
+    "prompt_format": "structured",
+    "songwriter_key": "minimax",
+    "instrumental_tag": "[instrumental]",
+    "lyric_tags": ["[intro]", "[verse]", "[pre-chorus]", "[chorus]", "[post-chorus]", "[bridge]", "[instrumental]", "[solo]", "[outro]"],
+    "estimate": {"seconds_per_audio_second": 8.8},
+    "min_duration_sec": 10,
+    "max_duration_sec": 360,
+    "sample_rate": 44100,
+    "supports": {"lyrics": true, "instrumental": true, "seed": true, "duration": true},
+    "variants": [
+      {"id": "minimax_music3:MiniMax-Music3-mxfp8", "name": "MiniMax Music 3 (mxfp8)", "quantization": "mxfp8",
+       "repo_id": "mlx-community/MiniMax-Music3-mxfp8", "weights_path": "mlx-community/MiniMax-Music3-mxfp8",
+       "size_gb": 13.87, "recommended_min_ram_gb": 32, "recommended": true},
+      {"id": "minimax_music3:MiniMax-Music3-4bit", "name": "MiniMax Music 3 (4bit)", "quantization": "4bit",
+       "repo_id": "mlx-community/MiniMax-Music3-4bit", "weights_path": "mlx-community/MiniMax-Music3-4bit",
+       "size_gb": 9.21, "recommended_min_ram_gb": 16, "recommended": false},
+      {"id": "minimax_music3:MiniMax-Music3-6bit", "name": "MiniMax Music 3 (6bit)", "quantization": "6bit",
+       "repo_id": "mlx-community/MiniMax-Music3-6bit", "weights_path": "mlx-community/MiniMax-Music3-6bit",
+       "size_gb": 11.70, "recommended_min_ram_gb": 24, "recommended": false},
+      {"id": "minimax_music3:MiniMax-Music3-8bit", "name": "MiniMax Music 3 (8bit)", "quantization": "8bit",
+       "repo_id": "mlx-community/MiniMax-Music3-8bit", "weights_path": "mlx-community/MiniMax-Music3-8bit",
+       "size_gb": 14.18, "recommended_min_ram_gb": 64, "recommended": false},
+      {"id": "minimax_music3:MiniMax-Music3-bf16", "name": "MiniMax Music 3 (bf16)", "quantization": "bf16",
+       "repo_id": "mlx-community/MiniMax-Music3-bf16", "weights_path": "mlx-community/MiniMax-Music3-bf16",
+       "size_gb": 28.52, "recommended_min_ram_gb": 96, "recommended": false}
+    ],
+    "presets": {
+      "draft": {"steps": 2},
+      "default": {"steps": 30, "guidance": 1.7}
+    },
+    "controls": [
+      {"name": "steps", "label": "Steps", "type": "number", "min": 2, "max": 30, "step": 2, "default": 30},
+      {"name": "guidance", "label": "Guidance", "type": "number", "min": 1.0, "max": 3.0, "step": 0.05, "default": 1.7}
+    ]
+  }
+}

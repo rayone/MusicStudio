@@ -15,8 +15,8 @@ public class StudioViewModel: ObservableObject {
     public let studioScript: String
 
     // MARK: - Model Selection & Visibility Configuration
-    @Published public var selectedModel: String = "minimax_music3:MiniMax-Music3-mxfp8"
-    @Published public var selectedModelFamily: ModelFamily = .minimax_music3
+    @Published public var selectedModel: String = ModelCatalog.defaultModelId
+    @Published public var selectedModelFamily: ModelFamily = .primary
     @Published public var availableModels: [String] = []
     @Published public var modelNames: [String: String] = [:]
     @Published public var unavailableModels: Set<String> = []
@@ -95,8 +95,8 @@ Sound of the future rolling through the land
     @Published public var cotMode: CoTMode = .full {
         didSet { if cotMode != oldValue { updatePreClickEta() } }
     }
-    /// The ABC score is consumed only by YuE2's symbolic planning (CoT Full/Melody).
-    public var usesAbcScore: Bool { selectedModelFamily == .yue2 && cotMode != .off }
+    /// The ABC score is consumed only by engines that list it (YuE2's symbolic planning).
+    public var usesAbcScore: Bool { engineSpec?.control("abc") != nil && cotMode != .off }
     // Seed configuration (FR-010)
     @Published public var isSeedLocked: Bool = false
     @Published public var lockedSeedString: String = ""
@@ -141,10 +141,10 @@ Sound of the future rolling through the land
     @Published public var isEtaOverrun: Bool = false
     /// Repeating 1s timer that keeps the countdown/clock ETAs live between engine events.
     private var etaTicker: Timer?
-    @Published public var evaluatingGenerationId: Int? = nil
-    @Published public var evalInstallStage: String = ""
-    @Published public var evalInstallFraction: Double = 0.0
-    public var isEvaluationRunning: Bool { evaluationProcess != nil }
+    /// In-flight SongBench work by generation id, shown on that track's Eval pill:
+    /// "Waiting", "Loading", "Scoring 40%", "Saving".
+    @Published public var evalProgress: [Int: String] = [:]
+    public var isEvaluationRunning: Bool { evaluationToken != nil }
 
     // MiniMax Progress metrics
     @Published public var currentArFrame: Int = 0
@@ -267,15 +267,42 @@ Sound of the future rolling through the land
     }
     // History & Queue
     @Published public var history: [GenerationHistoryItem] = []
+    @Published public var historySortOrder = [KeyPathComparator(\GenerationHistoryItem.timestamp, order: .reverse)] {
+        didSet { history.sort(using: historySortOrder) }
+    }
+    /// Serializes engine schema work and user-score writes off the main thread.
+    private let engineQueue = DispatchQueue(label: "studio.engine.serial")
+
+    /// Environment for every engine process; extras are merged per call site.
+    var engineEnvironment: [String: String] {
+        Self.makeEngineEnvironment(home: homeDirectory.path, db: dbPath)
+    }
+
+    private static func makeEngineEnvironment(home: String, db: String) -> [String: String] {
+        EngineProcess.environment(
+            home: home, db: db,
+            outputDir: UserDefaults.standard.string(forKey: "outputDirectory") ?? SetupManager.defaultOutputDirectory.path,
+            modelsDir: ModelCatalog.modelsDirectory.path)
+    }
     @Published public var queueJobs: [QueueJobItem] = []
     @Published public var queuePending: Int = 0
-    @Published public var songwriterSongs: [SongwriterSongSummary] = []
+    @Published public var songwriterSongs: [SongwriterSongSummary] = [] {
+        didSet { songwriterListVersion &+= 1 }
+    }
+    /// Which Songwriter takes this library has rendered or queued.
+    @Published public private(set) var songwriterLocalState = SongwriterLocalState()
+    /// Bumped whenever the song list or local state changes, so views rebuild derived data once.
+    @Published public private(set) var songwriterListVersion = 0
+    /// Takes whose jobs are being created right now (detail fetches are still in flight).
+    private var songwriterQueuing: Set<String> = []
     @Published public var isLoadingSongwriter: Bool = false
     @Published public var songwriterError: String? = nil
     @Published public var showSongwriterPopover: Bool = false
     @Published public var selectedSongwriterId: String? = nil
     @Published public var selectedSongwriterRevision: Int? = nil
     @Published public var selectedSongwriterTitle: String? = nil
+    @Published public var selectedSongwriterGenre: String? = nil
+    @Published public var selectedSongwriterSubgenre: String? = nil
     @Published public var songwriterLastConnectedAt: Date? = nil
 
     // Presets & Templates
@@ -285,16 +312,26 @@ Sound of the future rolling through the land
     @Published public var templateLoadNote: String = ""
     @Published public var searchQuery: String = "" {
         didSet {
+            // A new search starts in best-match order; a column picked during a search stays.
+            if oldValue.trimmingCharacters(in: .whitespaces).isEmpty, isSearching {
+                sortColumn = "match"
+                sortAscending = true
+            }
             scheduleTemplateSearch()
         }
     }
-    @Published public var isSemanticSearch: Bool = true {
-        didSet {
-            scheduleTemplateSearch()
-        }
-    }
+    public var isSearching: Bool { !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// Presets listed because their meaning matches the query, after the word matches.
+    @Published public private(set) var relatedTemplateIDs: Set<String> = []
+    @Published public private(set) var isFindingRelated = false
+    private var presetIndex = PresetSearchIndex()
     private var searchWorkItem: DispatchWorkItem?
-    @Published public var sortColumn: String = "title"
+    private var relatedWorkItem: DispatchWorkItem?
+    /// Related preset ids for one query, most similar first.
+    private var relatedResults: (query: String, ids: [String])?
+    private var relatedSearchRunning = false
+    /// "match" orders search results by relevance, and the full list by title.
+    @Published public var sortColumn: String = "match"
     @Published public var sortAscending: Bool = true
     @Published public var activeKeywords: [String] = []
     @Published public var allKeywords: [Keyword] = []
@@ -351,6 +388,7 @@ Sound of the future rolling through the land
         case defaults = "defaults"
         case layout = "layout"
         case storage = "storage"
+        case plugins = "plugins"
 
         public var id: String { rawValue }
 
@@ -361,6 +399,7 @@ Sound of the future rolling through the land
             case .defaults: return "Generation Defaults"
             case .layout: return "Layout & Interface"
             case .storage: return "Storage & System"
+            case .plugins: return "Plugins"
             }
         }
 
@@ -371,6 +410,7 @@ Sound of the future rolling through the land
             case .defaults: return "slider.horizontal.3"
             case .layout: return "uiwindow.split.2x1"
             case .storage: return "internaldrive"
+            case .plugins: return "puzzlepiece.extension"
             }
         }
     }
@@ -409,20 +449,11 @@ Sound of the future rolling through the land
     }
 
     // Generation Defaults Preferences
-    @Published public var defaultModelId: String = "minimax_music3:MiniMax-Music3-mxfp8" {
+    @Published public var defaultModelId: String = ModelCatalog.defaultModelId {
         didSet { UserDefaults.standard.set(defaultModelId, forKey: "defaultModelId") }
     }
     @Published public var defaultDuration: Double = 180.0 {
         didSet { UserDefaults.standard.set(defaultDuration, forKey: "defaultDuration") }
-    }
-    @Published public var defaultSteps: Int = 30 {
-        didSet { UserDefaults.standard.set(defaultSteps, forKey: "defaultSteps") }
-    }
-    @Published public var defaultGuidance: Double = 1.7 {
-        didSet { UserDefaults.standard.set(defaultGuidance, forKey: "defaultGuidance") }
-    }
-    @Published public var defaultCotMode: CoTMode = .full {
-        didSet { UserDefaults.standard.set(defaultCotMode.rawValue, forKey: "defaultCotMode") }
     }
     @Published public var defaultOutputFormat: AudioFormat = .mp3 {
         didSet { UserDefaults.standard.set(defaultOutputFormat.rawValue, forKey: "defaultOutputFormat") }
@@ -440,13 +471,55 @@ Sound of the future rolling through the land
     private let audioEngine = AudioEngine()
     /// Network audio output (casting). Lazily started on first discovery/select.
     public let netAudio: NetAudioController
+    /// Optional features in their own processes: SongBench now, cover art next (docs/PLUGINS.md).
+    let plugins: PluginHost
     private var playbackTimer: Timer?
     private var sleepAssertionId: IOPMAssertionID = 0
     @Published public var lastWorkerError: String? = nil
     private var workerProcess: Process?
-    private var evaluationProcess: Process?
+    /// The worker's stdin, for replies to its post_process requests.
+    var workerInput: FileHandle?
+    /// The Eval button's SongBench job, from queued until its result is recorded.
+    @Published var evaluationToken: UUID?
+    /// The SongBench job for the song the worker is waiting on.
+    var postProcessToken: UUID?
+    /// The "SongBench is not installed" warning was shown during this worker run.
+    var songBenchMissingWarned = false
     private var isSeeking = false
     private var netAudioCancellables = Set<AnyCancellable>()
+
+    private var engineServicesStarted = false
+
+    /// Starts what runs in the Python environment: the network audio sidecar, the schema
+    /// migration and the queue resume. Called once setup reports the environment ready, so a
+    /// one-time rebuild of the environment never races a process using it.
+    public func startEngineServices() {
+        guard !engineServicesStarted else { return }
+        engineServicesStarted = true
+        self.netAudio.autoStart()
+        let python = pythonBin, script = studioScript, path = dbPath, env = engineEnvironment
+        engineQueue.async { [weak self] in
+            let result = EngineProcess.run(python: python, arguments: [script, "--db", path, "schema", "--migrate"],
+                                           environment: env)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if result.status != 0 {
+                    let tail = result.output.split(separator: "\n").suffix(8).joined(separator: "\n")
+                    self.appendLog(component: .db, level: .error, message: "Database migration failed", detail: tail)
+                }
+                self.loadHistory()
+                // A prior process cannot still own a live job during a new app launch. Return any
+                // orphaned running row to the front of the queue before deciding whether to resume.
+                DB.shared.requeueRunningJobs()
+                self.refreshQueueDepth()
+                self.updatePreClickEta()
+                if self.queuePending > 0 {
+                    self.appendLog(component: .queue, level: .info, message: "\(self.queuePending) job(s) pending in database", detail: "pending=\(self.queuePending) paused=\(self.isQueuePaused)")
+                    if !self.isQueuePaused { self.startWorkerIfNeeded() }
+                }
+            }
+        }
+    }
 
     public init() {
         self.homeDirectory = SetupManager.defaultHomeDirectory
@@ -462,7 +535,9 @@ Sound of the future rolling through the land
         self.netAudio = NetAudioController(
             pythonBin: SetupManager.pythonBinURL.path,
             scriptPath: netScript,
-            homePath: SetupManager.defaultHomeDirectory.path)
+            environment: Self.makeEngineEnvironment(home: self.homeDirectory.path, db: self.dbPath))
+        self.plugins = PluginHost(bundleRoot: bundleResourceURL.appendingPathComponent("plugins", isDirectory: true),
+                                  uv: bundleResourceURL.appendingPathComponent("bin/uv").path)
 
         // Hook DB logging
         DB.logger = { [weak self] comp, lvl, msg, det in
@@ -486,25 +561,30 @@ Sound of the future rolling through the land
             }
         }
         self.observeNetAudioState()
-        // Point 1: spawn the network-audio sidecar and start discovering receivers at
-        // launch. The sidecar is a separate process with its own asyncio loop and a
-        // background discovery task, so this runs off the UI thread.
-        self.netAudio.autoStart()
+        // The network audio sidecar, schema migration and queue resume start in
+        // startEngineServices(), once the Python environment is ready.
+
+        self.plugins.onLog = { [weak self] isError, message in
+            self?.appendLog(component: .plugin, level: isError ? .error : .info, message: message)
+        }
+        // A queue start held back by a running evaluation goes as soon as it finishes.
+        self.plugins.onIdle = { [weak self] in self?.startWorkerIfNeeded() }
+        // Plugin state (installs, enable switches) redraws views that read it through the model.
+        self.plugins.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &netAudioCancellables)
 
         self.refreshModels()
-        self.loadHistory()
         self.loadTemplates()
-        // A prior process cannot still own a live job during a new app launch. Return any
-        // orphaned running row to the front of the queue before deciding whether to resume.
-        DB.shared.requeueRunningJobs()
-        self.refreshQueueDepth()
-        self.updatePreClickEta()
         self.refreshLyrics()
 
-        if queuePending > 0 {
-            appendLog(component: .queue, level: .info, message: "\(queuePending) job(s) pending in database", detail: "pending=\(queuePending) paused=\(isQueuePaused)")
-            if !isQueuePaused { startWorkerIfNeeded() }
-        }
+        // Start the Python services once setup reports the environment ready: at launch when
+        // nothing needs rebuilding, or as soon as a first-time setup or rebuild finishes.
+        SetupManager.shared.$state
+            .filter { $0 == .ready }
+            .first()
+            .sink { [weak self] _ in self?.startEngineServices() }
+            .store(in: &netAudioCancellables)
         // Load Layout Preferences
         let savedPromptHeight = UserDefaults.standard.double(forKey: "layoutPromptEditorHeight")
         if savedPromptHeight >= 80 { self.promptEditorHeight = CGFloat(savedPromptHeight) }
@@ -556,21 +636,6 @@ Sound of the future rolling through the land
             self.defaultDuration = savedDuration
             self.duration = savedDuration
         }
-        let savedSteps = UserDefaults.standard.integer(forKey: "defaultSteps")
-        if savedSteps > 0 {
-            self.defaultSteps = savedSteps
-            self.steps = savedSteps
-        }
-        let savedGuidance = UserDefaults.standard.double(forKey: "defaultGuidance")
-        if savedGuidance > 0 {
-            self.defaultGuidance = savedGuidance
-            self.guidance = savedGuidance
-        }
-        if let savedCot = UserDefaults.standard.string(forKey: "defaultCotMode"),
-           let mode = CoTMode(rawValue: savedCot) {
-            self.defaultCotMode = mode
-            self.cotMode = mode
-        }
         if let savedFmt = UserDefaults.standard.string(forKey: "defaultOutputFormat"),
            let fmt = AudioFormat(rawValue: savedFmt) {
             self.defaultOutputFormat = fmt
@@ -586,6 +651,8 @@ Sound of the future rolling through the land
             self.defaultInstrumental = savedInst
             self.isInstrumental = savedInst
         }
+        // Start from the selected engine's Default preset (docs/ENGINE_PLUGINS.md).
+        if let spec = engineSpec { applySettings(spec.settings(forPreset: "default")) }
     }
 
     public func loadSongwriterSongs(allRevisions: Bool = false) {
@@ -622,13 +689,13 @@ Sound of the future rolling through the land
         Task {
             do {
                 let song = try await SongwriterAPI.shared.song(id: summary.id, revision: targetRevision)
-                caption = selectedModelFamily == .yue2 ? song.resolvedYue2Style : song.resolvedMinimaxCaption
-                lyrics = song.resolvedLyrics
+                caption = song.resolvedPrompt(for: engineSpec)
+                lyrics = song.resolvedLyrics(for: engineSpec)
                 isInstrumental = song.resolvedInstrumental
                 if let suggestedDuration = song.resolvedDurationSec, suggestedDuration > 0 {
                     duration = suggestedDuration
                 }
-                if selectedModelFamily == .yue2 {
+                if engineSpec?.control("abc") != nil {
                     isLoadingEngineScore = true
                     abcScoreText = song.resolvedAbcScore
                     isLoadingEngineScore = false
@@ -636,6 +703,8 @@ Sound of the future rolling through the land
                 selectedSongwriterId = song.resolvedId
                 selectedSongwriterRevision = song.revision
                 selectedSongwriterTitle = song.resolvedTitle
+                selectedSongwriterGenre = song.resolvedGenre
+                selectedSongwriterSubgenre = song.resolvedSubgenre
                 statusText = "Imported from Songwriter: \(song.resolvedTitle) (Take \(song.revision))"
                 appendLog(component: .ui, level: .info, message: "Imported Songwriter song", detail: "id=\(song.resolvedId) revision=\(song.revision)")
             } catch {
@@ -649,6 +718,8 @@ Sound of the future rolling through the land
         selectedSongwriterId = nil
         selectedSongwriterRevision = nil
         selectedSongwriterTitle = nil
+        selectedSongwriterGenre = nil
+        selectedSongwriterSubgenre = nil
         statusText = "Songwriter association cleared"
     }
 
@@ -661,11 +732,13 @@ Sound of the future rolling through the land
 
         let runModel = selectedModel
         let family = selectedModelFamily
-        let runDuration = duration
+        let spec = engineSpec
+        let runDuration = queuedDuration(for: family)
         let runSteps = steps
         let runGuidance = guidance
         let runFormat = outputFormat.rawValue
         let runCot = cotMode.rawValue
+        let runOptions = extraOptions.mapValues(\.jsonValue)
         let usesAbc = usesAbcScore
         let batchId = UUID().uuidString
         let shouldStart = !isGenerating
@@ -681,8 +754,9 @@ Sound of the future rolling through the land
             for take in takes {
                 do {
                     let song = try await SongwriterAPI.shared.song(id: songId, revision: take)
-                    let takeCaption = family == .yue2 ? song.resolvedYue2Style : song.resolvedMinimaxCaption
-                    let takeLyrics = song.resolvedLyrics
+                    let takeCaption = song.resolvedPrompt(for: spec)
+                    let takeLyrics = song.resolvedInstrumental
+                        ? (spec?.instrumentalTag ?? "[instrumental]") : song.resolvedLyrics(for: spec)
 
                     var paramsObj: [String: Any] = [
                         "duration": runDuration,
@@ -690,13 +764,16 @@ Sound of the future rolling through the land
                         "guidance": runGuidance,
                         "format": runFormat,
                         "cot": runCot,
+                        "options": runOptions,
                         "songwriter_id": song.resolvedId,
                         "songwriter_revision": song.revision,
-                        "songwriter_title": song.resolvedTitle
+                        "songwriter_title": song.resolvedTitle,
+                        "genre": song.resolvedGenre,
+                        "subgenre": song.resolvedSubgenre
                     ]
 
-                    // YuE2 symbolic CoT only: snapshot the take's own ABC score durably.
-                    if family == .yue2, usesAbc,
+                    // Engines with an ABC control only: snapshot the take's own ABC score durably.
+                    if usesAbc,
                        !song.resolvedAbcScore.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         let abcDir = homeDirectory.appendingPathComponent("queue-abc", isDirectory: true)
                         let queuedAbc = abcDir.appendingPathComponent("score_\(UUID().uuidString).abc")
@@ -739,14 +816,20 @@ Sound of the future rolling through the land
     /// "queue all same-titled takes" both pass their distinct ids here.
     public func queueSongs(_ items: [(id: String, revision: Int, title: String)], label: String) {
         guard !items.isEmpty else { return }
+        // Mark them queued immediately so a second click cannot queue them twice.
+        let keys = Set(items.map { "\($0.id):\($0.revision)" })
+        songwriterQueuing.formUnion(keys)
+        refreshSongwriterLocalState()
 
         let runModel = selectedModel
         let family = selectedModelFamily
-        let runDuration = duration
+        let spec = engineSpec
+        let runDuration = queuedDuration(for: family)
         let runSteps = steps
         let runGuidance = guidance
         let runFormat = outputFormat.rawValue
         let runCot = cotMode.rawValue
+        let runOptions = extraOptions.mapValues(\.jsonValue)
         let usesAbc = usesAbcScore
         let batchId = UUID().uuidString
         let shouldStart = !isGenerating
@@ -762,8 +845,9 @@ Sound of the future rolling through the land
             for item in items {
                 do {
                     let song = try await SongwriterAPI.shared.song(id: item.id, revision: item.revision)
-                    let takeCaption = family == .yue2 ? song.resolvedYue2Style : song.resolvedMinimaxCaption
-                    let takeLyrics = song.resolvedLyrics
+                    let takeCaption = song.resolvedPrompt(for: spec)
+                    let takeLyrics = song.resolvedInstrumental
+                        ? (spec?.instrumentalTag ?? "[instrumental]") : song.resolvedLyrics(for: spec)
 
                     var paramsObj: [String: Any] = [
                         "duration": runDuration,
@@ -771,12 +855,15 @@ Sound of the future rolling through the land
                         "guidance": runGuidance,
                         "format": runFormat,
                         "cot": runCot,
+                        "options": runOptions,
                         "songwriter_id": song.resolvedId,
                         "songwriter_revision": song.revision,
-                        "songwriter_title": song.resolvedTitle
+                        "songwriter_title": song.resolvedTitle,
+                        "genre": song.resolvedGenre,
+                        "subgenre": song.resolvedSubgenre
                     ]
 
-                    if family == .yue2, usesAbc,
+                    if usesAbc,
                        !song.resolvedAbcScore.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         let abcDir = homeDirectory.appendingPathComponent("queue-abc", isDirectory: true)
                         let queuedAbc = abcDir.appendingPathComponent("score_\(UUID().uuidString).abc")
@@ -807,6 +894,7 @@ Sound of the future rolling through the land
                 }
             }
 
+            self.songwriterQueuing.subtract(keys)
             self.refreshQueueDepth()
             self.statusText = "Queued \(queued) of \(items.count) song\(items.count == 1 ? "" : "s") (\(label))"
             if shouldStart { self.startWorkerIfNeeded() }
@@ -819,9 +907,8 @@ Sound of the future rolling through the land
             selectModel(id: defaultModelId)
         }
         self.duration = defaultDuration
-        self.steps = defaultSteps
-        self.guidance = defaultGuidance
-        self.cotMode = defaultCotMode
+        // Steps, guidance and planning come from the engine's Default preset.
+        applyModelDefaults(for: selectedModelFamily)
         self.outputFormat = defaultOutputFormat
         self.batchCount = defaultBatchCount
         self.isInstrumental = defaultInstrumental
@@ -830,20 +917,13 @@ Sound of the future rolling through the land
     }
 
     public func resetGenerationDefaultsToFactory() {
-        let recMiniMax = ModelCatalog.recommendedModel(for: .minimax_music3)?.id ?? "minimax_music3:MiniMax-Music3-mxfp8"
-        self.defaultModelId = recMiniMax
+        self.defaultModelId = ModelCatalog.defaultModelId
         self.defaultDuration = 180.0
-        self.defaultSteps = 30
-        self.defaultGuidance = 1.7
-        self.defaultCotMode = .full
         self.defaultOutputFormat = .mp3
         self.defaultBatchCount = 1
         self.defaultInstrumental = false
         UserDefaults.standard.removeObject(forKey: "defaultModelId")
         UserDefaults.standard.removeObject(forKey: "defaultDuration")
-        UserDefaults.standard.removeObject(forKey: "defaultSteps")
-        UserDefaults.standard.removeObject(forKey: "defaultGuidance")
-        UserDefaults.standard.removeObject(forKey: "defaultCotMode")
         UserDefaults.standard.removeObject(forKey: "defaultOutputFormat")
         UserDefaults.standard.removeObject(forKey: "defaultBatchCount")
         UserDefaults.standard.removeObject(forKey: "defaultInstrumental")
@@ -894,25 +974,19 @@ Sound of the future rolling through the land
     public func selectModel(id: String) {
         self.selectedModel = id
         UserDefaults.standard.set(id, forKey: "lastSelectedModel")
-        if let def = ModelCatalog.model(withId: id) {
-            self.selectedModelFamily = def.family
-            applyModelDefaults(for: def.family)
-        } else if id.lowercased().contains("yue2") {
-            self.selectedModelFamily = .yue2
-            applyModelDefaults(for: .yue2)
-        } else {
-            self.selectedModelFamily = .minimax_music3
-            applyModelDefaults(for: .minimax_music3)
+        if let family = ModelFamily.of(modelId: id) {
+            self.selectedModelFamily = family
         }
+        applyModelDefaults(for: selectedModelFamily)
         self.rerenderCaptionForModelChange()
         self.updatePreClickEta()
         self.appendLog(component: .model, level: .info, message: "Selected active model: \(modelNames[id] ?? id)")
     }
 
     /// When the model family changes, re-render the currently selected template's prompt
-    /// into the format the newly selected model expects (structured for MiniMax, tagline for YuE2).
+    /// into the format the newly selected engine expects (its manifest's prompt_format).
     public func rerenderCaptionForModelChange() {
-        if selectedModelFamily == .yue2 {
+        if engineSpec?.usesTagline == true {
             // Prefer the structured template if one is selected; otherwise collapse the
             // current (possibly hand-typed or multi-line MiniMax) caption into a tagline.
             if let pt = selectedTemplate {
@@ -929,21 +1003,77 @@ Sound of the future rolling through the land
         }
     }
 
+    /// The selected model's engine manifest (Resources/engines/<id>/plugin.json).
+    var engineSpec: EngineSpec? { EngineCatalog.spec(for: selectedModelFamily) }
+
+    /// Values for the engine's own controls that have no dedicated field (an ACE-Step
+    /// scheduler, say). Filled from presets and sent with each job as `options`.
+    @Published var extraOptions: [String: EngineValue] = [:]
+
+    /// False for engines that end the song themselves (YuE2): they get no Duration control.
+    var engineSupportsDuration: Bool { engineSpec?.engine.supports.duration ?? true }
+
+    /// Starts a family from its engine's Default preset, with Duration kept in the engine's range.
     public func applyModelDefaults(for family: ModelFamily) {
-        switch family {
-        case .minimax_music3:
-            // MiniMax: 30 flow steps is the quality sweet spot; DiT CFG 1.7 is the tuned default.
-            self.steps = 30
-            self.guidance = 1.7
-            self.duration = min(max(self.duration, 10), 360)
-        case .yue2:
-            // YuE2: 32 NAR midpoint steps (engine default); CFG 1.0 (native), full CoT planning.
-            self.steps = 32
-            self.guidance = 1.0
-            self.cotMode = .full
-            self.duration = min(max(self.duration, 10), 360)
+        if let spec = EngineCatalog.spec(for: family) {
+            applySettings(spec.settings(forPreset: "default"))
+            self.duration = min(max(self.duration, spec.engine.min_duration_sec ?? 10), spec.engine.max_duration_sec)
         }
         updatePreClickEta()
+    }
+
+    /// Draft, Default or Quality, as the engine's manifest defines it.
+    public func applyPreset(_ name: String) {
+        guard let spec = engineSpec else { return }
+        applySettings(spec.settings(forPreset: name))
+        updatePreClickEta()
+    }
+
+    /// The preset the current settings match, if any.
+    var activePreset: String? {
+        guard let spec = engineSpec else { return nil }
+        return spec.presetNames.first { name in
+            spec.settings(forPreset: name).allSatisfy { key, value in settingMatches(key, value) }
+        }
+    }
+
+    private func applySettings(_ settings: [String: EngineValue]) {
+        if let value = settings["steps"]?.number { steps = Int(value) }
+        if let value = settings["guidance"]?.number { guidance = value }
+        if let value = settings["cot"]?.text, let mode = CoTMode(rawValue: value) { cotMode = mode }
+        extraOptions = settings.filter { !EngineSpec.dedicatedControls.contains($0.key) }
+    }
+
+    private func settingMatches(_ key: String, _ value: EngineValue) -> Bool {
+        switch key {
+        case "steps": return value.number.map { Int($0) == steps } ?? false
+        case "guidance": return value.number.map { abs($0 - guidance) < 0.001 } ?? false
+        case "cot": return value.text == cotMode.rawValue
+        case "precision", "abc": return true  // fixed by the variant, or free text
+        default: return extraOptions[key] == value
+        }
+    }
+
+    /// The length a job records. Engines that set their own length record their cap, because
+    /// the Songwriter report requires a requested duration.
+    func queuedDuration(for family: ModelFamily) -> Double {
+        guard let spec = EngineCatalog.spec(for: family), !spec.engine.supports.duration else { return duration }
+        return spec.engine.max_duration_sec
+    }
+
+    /// The step count if the engine's Steps control allows it, else the engine's default.
+    static func validSteps(_ steps: Int, for family: ModelFamily) -> Int {
+        guard let control = EngineCatalog.spec(for: family)?.control("steps"),
+              let lo = control.min, let hi = control.max else { return steps }
+        let increment = max(Int(control.step ?? 1), 1)
+        let fits = steps >= Int(lo) && steps <= Int(hi) && (steps - Int(lo)) % increment == 0
+        return fits ? steps : Int(control.default?.number ?? lo)
+    }
+
+    /// True when the model's engine ends songs itself, so a job's Duration is not its length.
+    static func setsOwnLength(_ modelId: String) -> Bool {
+        guard let spec = ModelFamily.of(modelId: modelId)?.spec else { return false }
+        return !spec.engine.supports.duration
     }
 
     public func refreshModels() {
@@ -960,8 +1090,7 @@ Sound of the future rolling through the land
             } else if let def = UserDefaults.standard.string(forKey: "defaultModelId"), !def.isEmpty {
                 self.selectedModel = def
             } else {
-                let recommended = ModelCatalog.recommendedModel(for: selectedModelFamily)?.id
-                self.selectedModel = recommended ?? "minimax_music3:MiniMax-Music3-mxfp8"
+                self.selectedModel = ModelCatalog.recommendedModel(for: selectedModelFamily)?.id ?? ModelCatalog.defaultModelId
             }
         }
         if let selected = ModelCatalog.model(withId: self.selectedModel) {
@@ -970,30 +1099,9 @@ Sound of the future rolling through the land
         updatePreClickEta()
     }
 
-    /// Formula-based per-song estimate (fallback when no historical data exists).
+    /// Estimate from the engine manifest's measured rate, used before this Mac has history.
     private func formulaSongSeconds() -> Double {
-        let mid = selectedModel.lowercased()
-        if selectedModelFamily == .minimax_music3 {
-            let isBf16 = mid.contains("bf16")
-            let is4bit = mid.contains("4bit")
-            let load = isBf16 ? 2.7 : (is4bit ? 1.8 : 2.2)
-            let arFps = isBf16 ? 15.0 : (is4bit ? 31.0 : 26.5)
-            let chunkStepCost = isBf16 ? (0.44 / 30.0) : (is4bit ? (0.18 / 30.0) : (0.22 / 30.0))
-            let frames = Int(duration * 25.0)
-            let chunks = frames <= 200 ? 1 : ((frames - 100) / 100)
-            return load + Double(frames) / arFps + Double(chunks * steps) * chunkStepCost + 2.0
-        } else {
-            let isBf16 = mid.contains("bf16")
-            let is4bit = mid.contains("4bit")
-            let load = isBf16 ? 3.0 : (is4bit ? 1.6 : 2.2)
-            let cotCost = cotMode == .off ? 0.0 : (cotMode == .melody ? 1.5 : (isBf16 ? 4.0 : 3.0))
-            let semRate = isBf16 ? 18.0 : (is4bit ? 28.0 : 24.0)
-            let semSecs = (duration * 25.0) / semRate
-            let narStepCost = isBf16 ? 0.75 : (is4bit ? 0.35 : 0.45)
-            let narSecs = Double(steps) * narStepCost
-            let vaeSecs = isBf16 ? 2.5 : (is4bit ? 1.5 : 1.8)
-            return load + cotCost + semSecs + narSecs + vaeSecs + 0.6
-        }
+        engineSpec?.estimatedSeconds(audioDuration: duration) ?? duration
     }
 
     /// Estimate wall-clock seconds for one song at the current model + params.
@@ -1001,6 +1109,10 @@ Sound of the future rolling through the land
     /// blends in the formula's fixed load/step overhead; falls back to pure formula.
     public func estimateSongSeconds() -> Double {
         let formula = formulaSongSeconds()
+        if !engineSupportsDuration {
+            // YuE2 picks its own length, so use how long recent YuE2 songs took.
+            return DB.shared.medianElapsedSeconds(modelId: selectedModel) ?? formula
+        }
         if let ratio = DB.shared.calibratedSecondsPerAudioSecond(modelId: selectedModel), ratio > 0 {
             // Calibrated model runs mostly scale with audio duration; use recorded ratio.
             let calibrated = ratio * duration
@@ -1068,13 +1180,15 @@ Sound of the future rolling through the land
     /// same DB-history calibration as the live song. Used for queued-row and total ETAs
     /// so each row reflects its own model/duration rather than the create-tab defaults.
     public func estimateSongSeconds(modelId: String, audioDuration: Double) -> Double {
-        if let ratio = DB.shared?.calibratedSecondsPerAudioSecond(modelId: modelId), ratio > 0 {
+        let ownLength = Self.setsOwnLength(modelId)
+        if ownLength, let median = DB.shared?.medianElapsedSeconds(modelId: modelId) {
+            return median   // the engine picks its own length: use how long recent songs took
+        }
+        if !ownLength, let ratio = DB.shared?.calibratedSecondsPerAudioSecond(modelId: modelId), ratio > 0 {
             return ratio * audioDuration
         }
-        // No history for this model: fall back to the create-tab formula scaled to duration.
-        let base = formulaSongSeconds()
-        let baseDur = max(duration, 1)
-        return base * (audioDuration / baseDur)
+        // No history for this model yet: the manifest's measured rate.
+        return ModelFamily.of(modelId: modelId)?.spec?.estimatedSeconds(audioDuration: audioDuration) ?? audioDuration
     }
 
     /// One monotonic clock owns both remaining time and percentage. The runtime estimate is
@@ -1106,11 +1220,12 @@ Sound of the future rolling through the land
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let items = DB.shared.fetchTemplates()
             let kws = DB.shared.fetchKeywords()
+            let index = PresetSearchIndex(presets: items)
 
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.templates = items
-                self.filteredTemplates = items
+                self.presetIndex = index
                 self.allKeywords = kws
                 self.templateLoadNote = ""
                 self.filterTemplates()
@@ -1120,7 +1235,7 @@ Sound of the future rolling through the land
 
     public func selectTemplate(_ pt: PromptTemplate) {
         self.selectedTemplate = pt
-        if selectedModelFamily == .yue2 {
+        if engineSpec?.usesTagline == true {
             self.caption = buildYuE2Tagline(from: pt)
         } else {
             self.caption = pt.caption
@@ -1289,152 +1404,123 @@ Sound of the future rolling through the land
     }
     public func scheduleTemplateSearch() {
         searchWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            let trimmed = self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if self.isSemanticSearch && trimmed.count >= 3 {
-                self.performAiSearch()
-            } else {
-                self.filterTemplates()
-            }
-        }
+        let work = DispatchWorkItem { [weak self] in self?.filterTemplates() }
         searchWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        scheduleRelatedSearch()
     }
 
+    /// One search for the preset library, like a web search:
+    /// 1. Word matches: every query word must appear (as the start of a word), ranked
+    ///    title, then style, then description (see `PresetSearchIndex`).
+    /// 2. Related presets: similar in meaning by the embedding index, listed after the
+    ///    word matches. Filters and keyword chips apply to both.
     public func filterTemplates() {
-        var results = templates
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let terms = q.split(separator: " ").map(String.init).filter { !$0.isEmpty }
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = PresetSearchIndex.terms(query)
+        let chipTerms = activeKeywords.map(PresetSearchIndex.terms).filter { !$0.isEmpty }
+        let passes: (PromptTemplate) -> Bool = { [self] t in
+            if selectedKey != "All" && t.key != selectedKey { return false }
+            if selectedScale != "All" && t.scale?.lowercased() != selectedScale.lowercased() { return false }
+            if selectedVocal != "All" && t.vocal.lowercased() != selectedVocal.lowercased() { return false }
+            if selectedTimeSignature != "All" && t.time_signature != selectedTimeSignature { return false }
+            if selectedVocalRegister != "All" && (t.vocal_register ?? "").lowercased() != selectedVocalRegister.lowercased() { return false }
+            if selectedLanguage != "All" && t.language.lowercased() != selectedLanguage.lowercased() { return false }
+            for chip in chipTerms where presetIndex.score(id: t.id, terms: chip) == nil { return false }
+            return true
+        }
 
-        // Keyword search via FTS5 (BM25). Intersect matched prompt ids with loaded
-        // templates, preserving FTS rank order. Falls back to substring scan on error.
-        if !terms.isEmpty {
-            if let ids = DB.shared?.searchTemplateIDs(q) {
-                let byId = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
-                results = ids.compactMap { byId[String($0)] }
-            } else {
-                results = results.filter { t in
-                    for term in terms where !t.searchBlob.contains(term) { return false }
-                    return true
-                }
+        var matches: [(template: PromptTemplate, score: Double)] = []
+        var related: [PromptTemplate] = []
+        if terms.isEmpty {
+            matches = templates.filter(passes).map { ($0, 0) }
+        } else {
+            for t in templates where passes(t) {
+                if let score = presetIndex.score(id: t.id, terms: terms) { matches.append((t, score)) }
+            }
+            if let rel = relatedResults, rel.query == query {
+                let matched = Set(matches.map(\.template.id))
+                let byId = Dictionary(uniqueKeysWithValues: templates.map { ($0.id, $0) })
+                related = rel.ids.compactMap { byId[$0] }.filter { !matched.contains($0.id) && passes($0) }
             }
         }
 
-        if selectedKey != "All" {
-            results = results.filter { $0.key == selectedKey }
+        let orderedMatches: [PromptTemplate]
+        if sortColumn == "match" && !terms.isEmpty {
+            orderedMatches = matches.sorted { a, b in
+                a.score != b.score ? a.score > b.score : columnOrder(a.template, b.template)
+            }.map(\.template)
+        } else {
+            orderedMatches = matches.map(\.template).sorted(by: columnOrder)
         }
-        if selectedScale != "All" {
-            results = results.filter { $0.scale?.lowercased() == selectedScale.lowercased() }
-        }
-        if selectedVocal != "All" {
-            results = results.filter { $0.vocal.lowercased() == selectedVocal.lowercased() }
-        }
-        if selectedTimeSignature != "All" {
-            results = results.filter { $0.time_signature == selectedTimeSignature }
-        }
-        if selectedVocalRegister != "All" {
-            results = results.filter { ($0.vocal_register ?? "").lowercased() == selectedVocalRegister.lowercased() }
-        }
-        if selectedLanguage != "All" {
-            results = results.filter { $0.language.lowercased() == selectedLanguage.lowercased() }
-        }
-        for kw in activeKeywords {
-            let k = kw.lowercased()
-            results = results.filter { $0.searchBlob.contains(k) }
-        }
-
-        self.filteredTemplates = results
-        self.sortTemplates()
+        // Related presets keep similarity order unless a column sort was picked.
+        let orderedRelated = sortColumn == "match" ? related : related.sorted(by: columnOrder)
+        relatedTemplateIDs = Set(orderedRelated.map(\.id))
+        filteredTemplates = orderedMatches + orderedRelated
     }
 
-    public func sortTemplates() {
+    /// Column order; "match" falls back to title. Ties break by title, then id.
+    private func columnOrder(_ a: PromptTemplate, _ b: PromptTemplate) -> Bool {
+        let order: ComparisonResult
         switch sortColumn {
-        case "title":
-            filteredTemplates.sort { sortAscending ? $0.title < $1.title : $0.title > $1.title }
         case "genre":
-            filteredTemplates.sort { sortAscending ? $0.genre < $1.genre : $0.genre > $1.genre }
+            order = a.genre.localizedStandardCompare(b.genre)
         case "bpm":
-            filteredTemplates.sort { sortAscending ? ($0.bpm ?? 0) < ($1.bpm ?? 0) : ($0.bpm ?? 0) > ($1.bpm ?? 0) }
+            let left = a.bpm ?? 0, right = b.bpm ?? 0
+            order = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
         default:
-            break
+            order = a.title.localizedStandardCompare(b.title)
         }
+        if order == .orderedSame {
+            let byTitle = a.title.localizedStandardCompare(b.title)
+            return byTitle == .orderedSame ? a.id < b.id : byTitle == .orderedAscending
+        }
+        return sortAscending ? order == .orderedAscending : order == .orderedDescending
     }
 
-    public func performAiSearch() {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            filterTemplates()
+    /// Waits for typing to pause before the embedding search; queries under 3 characters
+    /// get word matches only.
+    private func scheduleRelatedSearch() {
+        relatedWorkItem?.cancel()
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.count >= 3, relatedResults?.query != query else { return }
+        let work = DispatchWorkItem { [weak self] in self?.runRelatedSearch() }
+        relatedWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// Runs one embedding search at a time. A query typed meanwhile runs when this one
+    /// finishes; results for an old query are kept but never shown for a new one.
+    private func runRelatedSearch() {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.count >= 3, relatedResults?.query != query else {
+            isFindingRelated = false
             return
         }
-
-        self.statusText = "Searching semantic vector index..."
-        let query = trimmed
-        let py = self.pythonBin
-        let script = self.studioScript
-        let db = self.dbPath
-        let allTemplates = self.templates
-
+        guard !relatedSearchRunning else { return }
+        relatedSearchRunning = true
+        isFindingRelated = true
+        let py = pythonBin, script = studioScript, db = dbPath
+        let env = engineEnvironment.merging([
+            "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TQDM_DISABLE": "1", "TRANSFORMERS_VERBOSITY": "error",
+        ]) { $1 }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let task = Process()
-            let pipe = Pipe()
-            task.executableURL = URL(fileURLWithPath: py)
-            task.arguments = [script, "--db", db, "search", query, "--limit", "60"]
-            var env = ProcessInfo.processInfo.environment
-            env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-            env["TQDM_DISABLE"] = "1"
-            env["TRANSFORMERS_VERBOSITY"] = "error"
-            env["MUSICSTUDIO_MODELS_DIR"] = ModelCatalog.modelsDirectory.path
-            task.environment = env
-            task.standardOutput = pipe
-            task.standardError = pipe
-
-            do {
-                try task.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-
-                let rawStr = String(data: data, encoding: .utf8) ?? ""
-                var parsedItems: [[String: Any]]? = nil
-
-                if let startIdx = rawStr.firstIndex(of: "["),
-                   let endIdx = rawStr.lastIndex(of: "]"),
-                   startIdx <= endIdx {
-                    let jsonSlice = String(rawStr[startIdx...endIdx])
-                    if let d = jsonSlice.data(using: .utf8),
-                       let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
-                        parsedItems = arr
-                    }
+            let output = EngineProcess.run(python: py, arguments: [script, "--db", db, "search", query, "--limit", "60"],
+                                           environment: env).output
+            let ids = PresetSearchIndex.relatedIDs(fromEngineOutput: output)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.relatedSearchRunning = false
+                if ids == nil {
+                    self.appendLog(component: .search, level: .warn, message: "Related-preset search unavailable; showing word matches only",
+                                   detail: String(output.suffix(300)))
                 }
-
-                if let items = parsedItems, !items.isEmpty {
-                    var matches: [PromptTemplate] = []
-                    for item in items {
-                        let dbId = String(item["db_id"] as? Int ?? -1)
-                        let slug = item["id"] as? String ?? ""
-                        let itemTitle = (item["title"] as? String ?? "").lowercased()
-                        if let match = allTemplates.first(where: {
-                            $0.id == dbId || $0.id == slug || (!itemTitle.isEmpty && $0.title.lowercased() == itemTitle)
-                        }) {
-                            var m = match
-                            m.similarity = item["score"] as? Double
-                            matches.append(m)
-                        }
-                    }
-
-                    DispatchQueue.main.async {
-                        self?.filteredTemplates = matches
-                        self?.statusText = "Found \(matches.count) semantic matches for '\(query)'"
-                        self?.appendLog(component: .search, level: .info, message: "Semantic AI search complete", detail: "query='\(query)' matches=\(matches.count)")
-                    }
+                self.relatedResults = (query, ids ?? [])
+                if self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query {
+                    self.isFindingRelated = false
+                    self.filterTemplates()
                 } else {
-                    DispatchQueue.main.async {
-                        self?.filterTemplates()
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.filterTemplates()
+                    self.runRelatedSearch()
                 }
             }
         }
@@ -1444,23 +1530,20 @@ Sound of the future rolling through the land
         activeKeywords.removeAll { $0 == term }
         filterTemplates()
     }
+    /// Instrumental is a flag: it never edits the lyrics or the caption. The lyrics stay in the
+    /// editor (hidden while it is on) and come back when it is turned off; a queued take sends
+    /// the engine's instrumental tag instead of them.
     public func toggleInstrumental() {
-        self.isInstrumental.toggle()
-        if isInstrumental {
-            if selectedModelFamily == .minimax_music3 {
-                if !lyrics.contains("[instrumental]") {
-                    lyrics = "[instrumental]"
-                }
-            } else {
-                if !caption.contains("instrumental") {
-                    caption += ", instrumental, no vocals"
-                }
-            }
-        } else {
-            if lyrics.trimmingCharacters(in: .whitespacesAndNewlines) == "[instrumental]" {
-                lyrics = ""
-            }
+        isInstrumental.toggle()
+        // A reloaded instrumental take has only the tag as its lyrics; clear it so the editor starts empty.
+        if !isInstrumental, lyrics.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "[instrumental]" {
+            lyrics = ""
         }
+    }
+
+    /// The lyrics the selected engine gets for an instrumental take.
+    var instrumentalLyrics: String {
+        engineSpec?.instrumentalTag ?? "[instrumental]"
     }
 
     public func refreshLyrics() {
@@ -1469,9 +1552,9 @@ Sound of the future rolling through the land
     }
 
     public func insertLyricsTag(_ tag: String) {
+        // A tag means the user is writing lyrics: switch Instrumental off and keep the text.
         if isInstrumental {
             isInstrumental = false
-            lyrics = ""
         }
         if lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lyrics = tag + "\n"
@@ -1505,8 +1588,8 @@ Sound of the future rolling through the land
 
     private func enqueueCurrentParams(startWorker: Bool) {
         let runCaption = caption
-        let runLyrics = lyrics
-        let runDuration = duration
+        let runLyrics = isInstrumental ? instrumentalLyrics : lyrics
+        let runDuration = queuedDuration(for: selectedModelFamily)
         let runSteps = steps
         let runGuidance = guidance
         let runFormat = outputFormat.rawValue
@@ -1515,19 +1598,34 @@ Sound of the future rolling through the land
         // other family) the editor is hidden and the score is not sent.
         let runAbc = (!usesAbcScore || abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? nil : abcScoreText
         let runCot = cotMode.rawValue
+        let runOptions = extraOptions.mapValues(\.jsonValue)
 
         var paramsObj: [String: Any] = [
             "duration": runDuration,
             "steps": runSteps,
             "guidance": runGuidance,
             "format": runFormat,
-            "cot": runCot
+            "cot": runCot,
+            "options": runOptions
         ]
+        if let title = selectedTemplate?.title, !title.isEmpty {
+            paramsObj["title"] = title
+        }
+        if let t = selectedTemplate, !(t.subgenre.isEmpty && t.genre.isEmpty) {
+            paramsObj["genre"] = t.genre
+            paramsObj["subgenre"] = t.subgenre
+        }
         if let songwriterId = selectedSongwriterId, let songwriterRevision = selectedSongwriterRevision {
             paramsObj["songwriter_id"] = songwriterId
             paramsObj["songwriter_revision"] = songwriterRevision
             if let title = selectedSongwriterTitle, !title.isEmpty {
                 paramsObj["songwriter_title"] = title
+            }
+            // The imported song's genre wins over a preset that happens to be selected.
+            let swGenre = selectedSongwriterGenre ?? "", swSubgenre = selectedSongwriterSubgenre ?? ""
+            if !(swGenre.isEmpty && swSubgenre.isEmpty) {
+                paramsObj["genre"] = swGenre
+                paramsObj["subgenre"] = swSubgenre
             }
         }
         if let abc = runAbc {
@@ -1593,6 +1691,11 @@ Sound of the future rolling through the land
 
     public func startWorkerIfNeeded() {
         guard !isGenerating, !isQueuePaused, queuePending > 0 else { return }
+        // One heavyweight model at a time: a running evaluation finishes first (onIdle retries).
+        guard !plugins.isRunningJob else {
+            statusText = "Waiting for SongBench to finish…"
+            return
+        }
 
         self.lastWorkerError = nil
         self.isGenerating = true
@@ -1604,36 +1707,29 @@ Sound of the future rolling through the land
 
         let task = Process()
         task.executableURL = URL(fileURLWithPath: pythonBin)
-        task.arguments = [studioScript, "--db", dbPath, "--output-dir", outDir, "worker"]
+        // --post-process: after each song the worker waits for the plugin results on stdin.
+        task.arguments = [studioScript, "--db", dbPath, "--output-dir", outDir, "worker", "--post-process"]
+        task.environment = engineEnvironment.merging([
+            "SONGWRITER_API_URL": SongwriterAPI.configuredBaseURL,
+            "SONGWRITER_API_TOKEN": SongwriterAPI.configuredToken,
+        ]) { $1 }
 
-        var env = ProcessInfo.processInfo.environment
-        env["PYTHONUNBUFFERED"] = "1"
-        env["MUSICSTUDIO_HOME"] = homeDirectory.path
-        env["MUSICSTUDIO_DB"] = dbPath
-        env["MUSICSTUDIO_OUTPUT_DIR"] = outDir
-        env["MUSICSTUDIO_MODELS_DIR"] = ModelCatalog.modelsDirectory.path
-        env["SONGWRITER_API_URL"] = SongwriterAPI.configuredBaseURL
-        env["SONGWRITER_API_TOKEN"] = SongwriterAPI.configuredToken
-        task.environment = env
-
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-
-        let outHandle = pipe.fileHandleForReading
-        outHandle.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if !data.isEmpty, let line = String(data: data, encoding: .utf8) {
-                DispatchQueue.main.async {
-                    self?.parseWorkerOutput(line)
-                }
-            }
-        }
+        // Separate pipes: stdout carries JSON events, stderr is library output. Both are read
+        // whole-line, so an event split across pipe reads is never dropped or corrupted.
+        let outPipe = Pipe(), errPipe = Pipe()
+        task.standardOutput = outPipe
+        task.standardError = errPipe
+        let inPipe = Pipe()
+        task.standardInput = inPipe
+        // A reply after the worker exits must fail with EPIPE, not kill the app with SIGPIPE.
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        self.workerInput = inPipe.fileHandleForWriting
+        LineReader.attach(to: outPipe) { [weak self] lines in self?.parseWorkerLines(lines) }
+        LineReader.attach(to: errPipe) { [weak self] lines in self?.logProcessOutput(lines, component: .worker) }
 
         task.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                outHandle.readabilityHandler = nil
                 self.workerProcess = nil
                 self.isGenerating = false
                 self.allowSleep()
@@ -1646,7 +1742,9 @@ Sound of the future rolling through the land
                 self.liveRemainingSeconds = 0
                 self.generationStartTime = nil
                 self.stopEtaTicker()
-                self.clearEvaluationProgress()
+                self.workerInput = nil
+                self.plugins.generationActive = false
+                if let token = self.postProcessToken { self.plugins.cancel(token) }
 
                 if self.queuePending > 0 {
                     if self.isQueuePaused {
@@ -1667,10 +1765,14 @@ Sound of the future rolling through the land
         }
 
         self.workerProcess = task
+        self.songBenchMissingWarned = false
+        self.plugins.generationActive = true
         do {
             try task.run()
         } catch {
             self.workerProcess = nil
+            self.workerInput = nil
+            self.plugins.generationActive = false
             self.isGenerating = false
             self.setQueuePaused(true)
             self.refreshQueueDepth()
@@ -1680,14 +1782,14 @@ Sound of the future rolling through the land
         }
     }
 
-    private func clearEvaluationProgress() {
-        evaluatingGenerationId = nil
-        evalInstallStage = ""
-        evalInstallFraction = 0.0
+    /// stderr lines from an engine process: console text, never parsed as events.
+    func logProcessOutput(_ lines: [String], component: LogComponent) {
+        for line in lines where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            appendLog(line, component: component, level: .info)
+        }
     }
 
-    private func parseWorkerOutput(_ output: String) {
-        let lines = output.components(separatedBy: .newlines)
+    func parseWorkerLines(_ lines: [String]) {
         for l in lines where !l.trimmingCharacters(in: .whitespaces).isEmpty {
             if let data = l.data(using: .utf8),
                let msg = try? JSONDecoder().decode(EventMessage.self, from: data) {
@@ -1701,6 +1803,7 @@ Sound of the future rolling through the land
                         statusText = txt
                     }
                 } else if msg.event == "start" {
+                    plugins.generationActive = true
                     liveStage = "Initializing"
                     currentArFrame = 0
                     currentFlowChunk = 0
@@ -1755,27 +1858,13 @@ Sound of the future rolling through the land
                         statusText = "Decoding waveform audio..."
                         self.appendLog(component: .vae, level: .info, message: msg.message ?? "Decoding latents to final waveform", detail: "")
                     }
-                } else if msg.event == "eval_install_start" || msg.event == "eval_install_progress" {
-                    evaluatingGenerationId = msg.generation_id
-                    evalInstallStage = msg.stage ?? "Installing"
-                    evalInstallFraction = msg.fraction ?? evalInstallFraction
-                    statusText = "SongBench: \(evalInstallStage) \(Int(evalInstallFraction * 100))%"
-                    self.loadHistory()
-                    self.appendLog(component: .eval, level: lvl, message: "SongBench \(evalInstallStage)", detail: "progress=\(Int(evalInstallFraction * 100))%")
-                } else if msg.event == "eval_start" {
-                    evaluatingGenerationId = msg.generation_id
-                    evalInstallStage = ""
-                    evalInstallFraction = 0.0
-                    statusText = "Scoring completed track…"
-                    self.loadHistory()
-                    self.appendLog(component: .eval, level: .info, message: "SongBench scoring started", detail: "generation=\(msg.generation_id ?? 0)")
+                } else if msg.event == "post_process" {
+                    handlePostProcess(msg)
                 } else if msg.event == "eval_complete" {
-                    clearEvaluationProgress()
                     self.loadHistory()
                     statusText = "SongBench evaluation complete"
                     self.appendLog(component: .eval, level: .info, message: "SongBench evaluation completed", detail: "generation=\(msg.generation_id ?? 0)")
                 } else if msg.event == "eval_failed" {
-                    clearEvaluationProgress()
                     self.loadHistory()
                     let warning = msg.error ?? msg.message ?? "SongBench evaluation failed"
                     statusText = "Evaluation failed — track preserved"
@@ -1875,54 +1964,65 @@ Sound of the future rolling through the land
         self.queuePending = DB.shared.pendingJobCount()
         self.queueJobs = DB.shared.fetchQueueJobs()
         self.recomputeQueueEta()
+        refreshSongwriterLocalState()
+    }
+
+    public func refreshSongwriterLocalState() {
+        var state = DB.shared.songwriterLocalState()
+        state.queued.formUnion(songwriterQueuing)
+        guard state != songwriterLocalState else { return }
+        songwriterLocalState = state
+        songwriterListVersion &+= 1
     }
 
     public func loadHistory() {
-        self.history = DB.shared.fetchGenerations()
+        self.history = DB.shared.fetchGenerations().sorted(using: historySortOrder)
+        if let id = selectedTrack?.id {
+            selectedTrack = history.first { $0.id == id }
+        }
+        refreshSongwriterLocalState()
     }
 
-    public func evaluateGeneration(_ item: GenerationHistoryItem) {
-        guard evaluationProcess == nil else { return }
-        guard let generationId = Int(item.id), FileManager.default.fileExists(atPath: item.output_file) else {
-            appendLog(component: .eval, level: .warn, message: "Generation audio is unavailable", detail: item.output_file)
+    /// Sets or clears the listener's 0.0-10.0 rating. `studio.py rate` writes it into an MP3
+    /// as an ID3 POPM frame, then into the database. The plugin host keeps cover and SongBench
+    /// jobs off the file meanwhile, so two writers never replace it at the same time.
+    public func setUserRating(_ rating: Double?, for item: GenerationHistoryItem) {
+        if let rating, !UserRating.isValid(rating) {
+            statusText = "Score must be from 0.0 to 10.0 with at most one decimal"
             return
         }
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: pythonBin)
-        process.arguments = [studioScript, "--db", dbPath, "songbench", item.output_file, "--generation-id", String(generationId)]
-        var environment = ProcessInfo.processInfo.environment
-        environment["PYTHONUNBUFFERED"] = "1"
-        environment["MUSICSTUDIO_HOME"] = homeDirectory.path
-        environment["MUSICSTUDIO_MODELS_DIR"] = ModelCatalog.modelsDirectory.path
-        process.environment = environment
-        process.standardOutput = pipe
-        process.standardError = pipe
-        let handle = pipe.fileHandleForReading
-        handle.readabilityHandler = { [weak self] output in
-            let data = output.availableData
-            if !data.isEmpty, let text = String(data: data, encoding: .utf8) {
-                DispatchQueue.main.async { self?.parseWorkerOutput(text) }
+        guard let generationId = Int(item.id) else { return }
+        var arguments = [studioScript, "--db", dbPath, "rate", "--generation-id", String(generationId)]
+        arguments += rating.map { ["--rating", String(format: "%.1f", $0)] } ?? ["--clear"]
+        let python = pythonBin, env = engineEnvironment
+        plugins.withFile(item.output_file) { [weak self] done in
+            self?.engineQueue.async {
+                let result = EngineProcess.run(python: python, arguments: arguments, environment: env)
+                DispatchQueue.main.async {
+                    done()
+                    guard let self else { return }
+                    if result.status != 0 {
+                        let reason = Self.ratingError(result.output)
+                        self.statusText = "Could not save the rating: \(reason)"
+                        self.appendLog(component: .db, level: .error, message: "Rating was not saved", detail: reason)
+                    }
+                    self.loadHistory()
+                }
             }
-        }
-        process.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
-                handle.readabilityHandler = nil
-                self?.evaluationProcess = nil
-                self?.clearEvaluationProgress()
-                self?.loadHistory()
-            }
-        }
-        evaluationProcess = process
-        evaluatingGenerationId = generationId
-        do {
-            try process.run()
-        } catch {
-            evaluationProcess = nil
-            clearEvaluationProgress()
-            appendLog(component: .eval, level: .warn, message: "Could not start SongBench evaluation", detail: error.localizedDescription)
         }
     }
+
+    /// The `error` from `studio.py rate`'s JSON reply, else its last output line.
+    private static func ratingError(_ output: String) -> String {
+        let last = output.split(separator: "\n").last.map(String.init) ?? ""
+        if let data = last.data(using: .utf8),
+           let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let error = reply["error"] as? String {
+            return error
+        }
+        return last.isEmpty ? "studio.py rate failed" : last
+    }
+
 
 
     /// Repopulate the entire Create tab from a rendered track's stored metadata + sidecar files.
@@ -1931,10 +2031,8 @@ Sound of the future rolling through the land
         // Model family + selection
         if !item.model.isEmpty, ModelCatalog.model(withId: item.model) != nil {
             selectModel(id: item.model)
-        } else if item.model.lowercased().contains("yue2") {
-            selectedModelFamily = .yue2
-        } else {
-            selectedModelFamily = .minimax_music3
+        } else if let family = ModelFamily.of(modelId: item.model) {
+            selectedModelFamily = family
         }
 
         // Caption + lyrics from the recorded generation
@@ -1944,9 +2042,25 @@ Sound of the future rolling through the land
             || item.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         // Params
-        self.duration = item.duration
-        self.steps = item.steps
+        if engineSupportsDuration { self.duration = item.duration }
+        self.steps = Self.validSteps(item.steps, for: selectedModelFamily)
         self.guidance = item.guidance
+
+        // Songwriter link: a reloaded Songwriter take queues as that song again, with its
+        // title and genre. Any other render clears an earlier import, so its link is not reused.
+        if let link = DB.shared.songwriterLink(generationId: item.id) {
+            selectedSongwriterId = link.id
+            selectedSongwriterRevision = link.revision
+            selectedSongwriterTitle = link.title ?? item.title
+            selectedSongwriterGenre = link.genre
+            selectedSongwriterSubgenre = link.subgenre
+        } else {
+            selectedSongwriterId = nil
+            selectedSongwriterRevision = nil
+            selectedSongwriterTitle = nil
+            selectedSongwriterGenre = nil
+            selectedSongwriterSubgenre = nil
+        }
 
         // Seed (lock to reproduce)
         self.lockedSeedString = String(item.seed)
@@ -1995,7 +2109,12 @@ Sound of the future rolling through the land
             self.currentPlayingFile = path
             self.audioDuration = audioEngine.durationSeconds
             startPlaybackTimer()
-            if isCasting { netAudio.setTitle(URL(fileURLWithPath: path).lastPathComponent) }
+            if isCasting {
+                netAudio.setTitle(URL(fileURLWithPath: path).lastPathComponent)
+                // The receiver may have dropped its session while nothing played;
+                // resume makes the sidecar verify audio reaches it and restart if not.
+                netAudio.transport("resume")
+            }
         } catch {
             self.statusText = "Playback error: \(error.localizedDescription)"
         }
@@ -2194,29 +2313,15 @@ Sound of the future rolling through the land
         spectrogramInFlight.insert(path)
         let py = pythonBin
         let script = studioScript
-        let home = homeDirectory.path
+        let env = engineEnvironment
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let task = Process()
-            let pipe = Pipe()
-            task.executableURL = URL(fileURLWithPath: py)
-            task.arguments = [script, "spectrogram", path]
-            task.standardOutput = pipe
-            task.standardError = Pipe()
-            var env = ProcessInfo.processInfo.environment
-            env["MUSICSTUDIO_HOME"] = home
-            task.environment = env
-            var pngPath: String? = nil
-            do {
-                try task.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let p = obj["path"] as? String {
-                    pngPath = p
-                }
-            } catch {
-                pngPath = nil
-            }
+            let output = EngineProcess.run(python: py, arguments: [script, "spectrogram", path], environment: env).output
+            // Output merges engine logs with the result; the result is the last JSON object with a path.
+            let pngPath = output.split(separator: "\n").reversed().lazy.compactMap { line -> String? in
+                guard let d = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+                return obj["path"] as? String
+            }.first
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.spectrogramInFlight.remove(path)
@@ -2251,32 +2356,23 @@ Sound of the future rolling through the land
         // the post-effect tap that feeds a receiver. Prefer the AU build whenever one is
         // installed, even if the user picked the .vst3.
         let liveAUPath = isAU ? path : AudioUnitHost.sibling(of: path, ext: "component")
-        let py = pythonBin, script = studioScript, home = homeDirectory.path
+        let py = pythonBin, script = studioScript, env = engineEnvironment
         // --list-params requires an input arg; use the selected track or any placeholder.
         let inputArg = selectedTrack?.output_file ?? "/dev/null"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let task = Process(); let pipe = Pipe()
-            task.executableURL = URL(fileURLWithPath: py)
-            task.arguments = [script, "effect", inputArg, "--plugin", renderPath, "--list-params"]
-            task.standardOutput = pipe; task.standardError = Pipe()
-            var env = ProcessInfo.processInfo.environment
-            env["MUSICSTUDIO_HOME"] = home; task.environment = env
+            let output = EngineProcess.run(python: py, arguments: [script, "effect", inputArg, "--plugin", renderPath, "--list-params"],
+                                           environment: env).output
             var plugin: VSTPlugin? = nil
             var errMsg: String? = nil
-            do {
-                try task.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                if let p = VSTPlugin.parse(data, path: path, renderPath: renderPath) {
-                    plugin = p
-                } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let e = obj["error"] as? String {
-                    errMsg = e
-                } else {
-                    errMsg = "Could not read plugin parameters."
-                }
-            } catch {
-                errMsg = error.localizedDescription
+            // Output merges engine logs with the result; parse the last JSON line.
+            let lastJSON = output.split(separator: "\n").last { $0.hasPrefix("{") }.map { Data($0.utf8) } ?? Data(output.utf8)
+            if let p = VSTPlugin.parse(lastJSON, path: path, renderPath: renderPath) {
+                plugin = p
+            } else if let obj = try? JSONSerialization.jsonObject(with: lastJSON) as? [String: Any],
+                      let e = obj["error"] as? String {
+                errMsg = e
+            } else {
+                errMsg = "Could not read plugin parameters."
             }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -2359,36 +2455,24 @@ Sound of the future rolling through the land
     private func renderVST(to outURL: URL, completion: @escaping (Result<URL, Error>) -> Void) {
         guard let plugin = loadedPlugin, let track = selectedTrack else { return }
         pluginBusy = true
-        let py = pythonBin, script = studioScript, home = homeDirectory.path
-        var args = [script, "effect", track.output_file, "--plugin", plugin.renderPath, "--output", outURL.path]
+        let py = pythonBin, env = engineEnvironment
+        var args = [studioScript, "effect", track.output_file, "--plugin", plugin.renderPath, "--output", outURL.path]
         // Send every control the user moved, as normalized positions (same scale as the AU).
         let defaults = Dictionary(uniqueKeysWithValues: plugin.parameters.map { ($0.name, $0.raw) })
         for p in pluginParameters where abs(p.raw - (defaults[p.name] ?? -1)) > 1e-6 {
             args += ["--raw", "\(p.name)=\(p.raw)"]
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let task = Process(); let pipe = Pipe()
-            task.executableURL = URL(fileURLWithPath: py)
-            task.arguments = args
-            task.standardOutput = pipe; task.standardError = Pipe()
-            var env = ProcessInfo.processInfo.environment
-            env["MUSICSTUDIO_HOME"] = home; task.environment = env
+            let output = EngineProcess.run(python: py, arguments: args, environment: env).output
             var ok = false; var errMsg: String? = nil
-            do {
-                try task.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                // Engine prints log lines then a final JSON object; take the last JSON line.
-                let lines = String(data: data, encoding: .utf8)?
-                    .split(separator: "\n").map(String.init) ?? []
-                for line in lines.reversed() {
-                    if let d = line.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                        if obj["status"] as? String == "ok" { ok = true; break }
-                        if let e = obj["error"] as? String { errMsg = e; break }
-                    }
+            // Engine prints log lines then a final JSON object; take the last JSON line.
+            for line in output.split(separator: "\n").reversed() {
+                if let d = line.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    if obj["status"] as? String == "ok" { ok = true; break }
+                    if let e = obj["error"] as? String { errMsg = e; break }
                 }
-            } catch { errMsg = error.localizedDescription }
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pluginBusy = false
@@ -2591,37 +2675,22 @@ Sound of the future rolling through the land
     /// Encode a rendered temp WAV into the chosen format (tags copied from the source),
     /// then reveal the file. Runs the engine's `convert` off the main thread.
     private func encodeRender(tmpWav: URL, to out: URL, format: AudioFormat, tagsFrom src: URL) {
-        let py = pythonBin, script = studioScript, home = homeDirectory.path
+        let py = pythonBin, script = studioScript, env = engineEnvironment
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let task = Process()
-            let pipe = Pipe()
-            task.executableURL = URL(fileURLWithPath: py)
-            task.arguments = [script, "convert", tmpWav.path, format.rawValue,
-                              "--output", out.path, "--tags-from", src.path]
-            task.standardOutput = pipe
-            task.standardError = Pipe()
-            var env = ProcessInfo.processInfo.environment
-            env["MUSICSTUDIO_HOME"] = home
-            task.environment = env
+            let result = EngineProcess.run(python: py, arguments: [script, "convert", tmpWav.path, format.rawValue,
+                                                                   "--output", out.path, "--tags-from", src.path],
+                                           environment: env)
             var errMsg: String? = nil
-            do {
-                try task.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                let lines = String(data: data, encoding: .utf8)?
-                    .split(separator: "\n").map(String.init) ?? []
-                for line in lines.reversed() {
-                    if let d = line.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                       obj["event"] == nil {
-                        errMsg = obj["error"] as? String
-                        break
-                    }
+            for line in result.output.split(separator: "\n").reversed() {
+                if let d = line.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   obj["event"] == nil {
+                    errMsg = obj["error"] as? String
+                    break
                 }
-                if task.terminationStatus != 0 && errMsg == nil { errMsg = "Encoding failed." }
-            } catch {
-                errMsg = error.localizedDescription
             }
+            if result.status == -1 { errMsg = result.output }
+            if result.status != 0 && errMsg == nil { errMsg = "Encoding failed." }
             try? FileManager.default.removeItem(at: tmpWav)
             DispatchQueue.main.async {
                 guard let self else { return }

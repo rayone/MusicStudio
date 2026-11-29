@@ -83,7 +83,7 @@ public struct StyleLibraryView: View {
                         .foregroundColor(Theme.yellow)
                         .lineLimit(1)
                 } else {
-                    Text("\(vm.filteredTemplates.count) of \(vm.templates.count) presets")
+                    Text(countText)
                         .font(Theme.small)
                         .foregroundColor(Theme.comment)
                 }
@@ -107,60 +107,34 @@ public struct StyleLibraryView: View {
                 .help("Create and save a new style preset")
             }
 
-            // Search Bar (Keyword vs Semantic AI)
+            // Search: word matches first, then related presets found by meaning.
             HStack(spacing: 6) {
-                Image(systemName: vm.isSemanticSearch ? "sparkles" : "magnifyingglass")
+                Image(systemName: "magnifyingglass")
                     .font(Theme.small)
-                    .foregroundColor(vm.isSemanticSearch ? Theme.purple : Theme.comment)
+                    .foregroundColor(vm.isSearching ? Theme.blue : Theme.comment)
 
-                TextField(vm.isSemanticSearch
-                          ? "Semantic AI Search (e.g. dark cyberpunk synth, sad piano ballad)..."
-                          : "Search title, genre, subgenre, mood, instruments (e.g. trap influences)...",
+                TextField("Search presets, or describe a sound (e.g. dark trance, sad piano ballad)...",
                           text: $vm.searchQuery)
                     .textFieldStyle(.plain)
                     .font(Theme.body)
                     .foregroundColor(Theme.fg)
-                    .onSubmit {
-                        if vm.isSemanticSearch {
-                            vm.performAiSearch()
-                        } else {
-                            vm.filterTemplates()
-                        }
-                    }
+                    .onSubmit { vm.filterTemplates() }
+
+                if vm.isFindingRelated {
+                    ProgressView()
+                        .controlSize(.small)
+                        .help("Finding related presets…")
+                }
 
                 if !vm.searchQuery.isEmpty {
-                    Button(action: {
-                        vm.searchQuery = ""
-                        vm.filterTemplates()
-                    }) {
+                    Button(action: { vm.searchQuery = "" }) {
                         Image(systemName: "xmark.circle.fill")
                             .font(Theme.small)
                             .foregroundColor(Theme.comment)
                     }
                     .buttonStyle(.plain)
+                    .help("Clear search")
                 }
-
-                Button(action: {
-                    vm.isSemanticSearch.toggle()
-                    if vm.isSemanticSearch && !vm.searchQuery.isEmpty {
-                        vm.performAiSearch()
-                    } else {
-                        vm.filterTemplates()
-                    }
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: vm.isSemanticSearch ? "sparkles" : "text.magnifyingglass")
-                        Text(vm.isSemanticSearch ? "AI Search" : "Text Match")
-                    }
-                    .font(Theme.smallMedium)
-                    .foregroundColor(vm.isSemanticSearch ? Theme.purple : Theme.comment)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(vm.isSemanticSearch ? Theme.purple.opacity(0.18) : Theme.bgDark)
-                    .cornerRadius(4)
-                }
-                .buttonStyle(.plain)
-                .help(vm.isSemanticSearch ? "Switch to exact multi-term keyword search" : "Switch to Qwen3 semantic vector search")
 
                 Button(action: {
                     withAnimation(.easeInOut(duration: 0.15)) {
@@ -193,7 +167,11 @@ public struct StyleLibraryView: View {
             ScrollViewReader { _ in
                 ScrollView {
                     LazyVStack(spacing: 1) {
+                        let firstRelated = vm.filteredTemplates.first { vm.relatedTemplateIDs.contains($0.id) }?.id
                         ForEach(vm.filteredTemplates) { pt in
+                            if pt.id == firstRelated {
+                                relatedHeader(onlyRelated: pt.id == vm.filteredTemplates.first?.id)
+                            }
                             presetRow(pt)
                                 .id(pt.id)
                         }
@@ -204,16 +182,24 @@ public struct StyleLibraryView: View {
                 .background(Theme.bgDark)
                 .cornerRadius(6)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                .overlay {
+                    if vm.filteredTemplates.isEmpty && vm.templateLoadNote.isEmpty && !vm.isFindingRelated {
+                        Text(vm.isSearching ? "No presets match “\(vm.searchQuery.trimmingCharacters(in: .whitespaces))”."
+                                            : "No presets match the current filters.")
+                            .font(Theme.small)
+                            .foregroundColor(Theme.comment)
+                    }
+                }
             }
 
             // Prompt / Caption Editor
             HStack(spacing: 6) {
-                Text(vm.selectedModelFamily == .yue2 ? "STYLE TAGLINE (YuE2)" : "MUSIC PROMPT (MiniMax)")
+                Text("\(vm.engineSpec?.usesTagline == true ? "STYLE TAGLINE" : "MUSIC PROMPT") (\(vm.selectedModelFamily.displayName))")
                     .font(Theme.smallBold)
                     .foregroundColor(Theme.comment)
                 Spacer()
 
-                if vm.selectedModelFamily == .yue2 {
+                if vm.engineSpec?.usesTagline == true {
                     Button("Convert from Caption") {
                         if let pt = vm.selectedTemplate {
                             vm.caption = vm.buildYuE2Tagline(from: pt)
@@ -272,17 +258,33 @@ public struct StyleLibraryView: View {
 
     private var tableHeader: some View {
         HStack(spacing: 6) {
-            Button(action: { toggleSort("title") }) {
-                HStack(spacing: 2) {
-                    Text("TITLE")
-                    if vm.sortColumn == "title" {
-                        Image(systemName: vm.sortAscending ? "chevron.up" : "chevron.down")
+            HStack(spacing: 8) {
+                Button(action: { toggleSort("title") }) {
+                    HStack(spacing: 2) {
+                        Text("TITLE")
+                        if effectiveSort == "title" {
+                            Image(systemName: vm.sortAscending ? "chevron.up" : "chevron.down")
+                        }
                     }
+                    .font(Theme.smallBold)
+                    .foregroundColor(effectiveSort == "title" ? Theme.cyan : Theme.comment)
                 }
-                .font(Theme.smallBold)
-                .foregroundColor(vm.sortColumn == "title" ? Theme.cyan : Theme.comment)
+                .buttonStyle(.plain)
+
+                if vm.isSearching {
+                    Button(action: {
+                        vm.sortColumn = "match"
+                        vm.sortAscending = true
+                        vm.filterTemplates()
+                    }) {
+                        Text("BEST MATCH")
+                            .font(Theme.smallBold)
+                            .foregroundColor(vm.sortColumn == "match" ? Theme.cyan : Theme.comment)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Order results by relevance: title matches first, then style, then description")
+                }
             }
-            .buttonStyle(.plain)
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Button(action: { toggleSort("genre") }) {
@@ -537,13 +539,40 @@ public struct StyleLibraryView: View {
         .onChange(of: vm.selectedLanguage) { _, _ in vm.filterTemplates() }
     }
 
+    /// Without a search, "match" order is title order, so TITLE shows as the active column.
+    private var effectiveSort: String {
+        vm.sortColumn == "match" && !vm.isSearching ? "title" : vm.sortColumn
+    }
+
+    private var countText: String {
+        guard vm.isSearching else { return "\(vm.filteredTemplates.count) of \(vm.templates.count) presets" }
+        let related = vm.relatedTemplateIDs.count
+        let matches = vm.filteredTemplates.count - related
+        return "\(matches) of \(vm.templates.count) presets" + (related > 0 ? " · \(related) related" : "")
+    }
+
+    /// Divider between word matches and presets found by meaning.
+    private func relatedHeader(onlyRelated: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 9))
+            Text(onlyRelated ? "NO PRESET CONTAINS EVERY WORD · RELATED PRESETS" : "RELATED · SIMILAR STYLE OR MOOD")
+                .font(.system(size: 9, weight: .semibold))
+            Spacer()
+        }
+        .foregroundColor(Theme.purple)
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 3)
+    }
+
     private func toggleSort(_ col: String) {
-        if vm.sortColumn == col {
+        if effectiveSort == col {
             vm.sortAscending.toggle()
         } else {
-            vm.sortColumn = col
             vm.sortAscending = true
         }
-        vm.sortTemplates()
+        vm.sortColumn = col
+        vm.filterTemplates()
     }
 }

@@ -1,9 +1,13 @@
-"""Regression tests for the cast-after-sleep fix in Resources/netaudio.py.
+"""Regression tests for cast session reactivation in Resources/netaudio.py.
 
 When a renderer sleeps and a new track is played, the existing backend session is
 stale: a plain ``start_stream`` throws. ``Controller.play_file`` must reactivate the
 pipeline (release -> connect -> start_stream) once, ending in ``streaming`` on recovery
 or ``error`` (with an emitted event) if the retry also fails.
+
+When a receiver drops its live session after sitting idle, ``resume`` succeeds but
+nothing plays. ``Controller.transport("resume")`` must check that the receiver pulls
+fresh stream audio and restart (then rebuild) the session when it does not.
 
 Stdlib-only (``python3 -m unittest discover tests``); no pytest, no live renderer.
 """
@@ -56,6 +60,9 @@ class _FakeBackend:
     async def connect(self, receiver):
         self.calls.append("connect")
         self.connected = True
+
+    async def transport(self, receiver, action):
+        self.calls.append(action)
 
 
 class _FakeReceiver:
@@ -125,6 +132,72 @@ class PlayFileReactivationTests(unittest.TestCase):
 
         self.assertEqual(backend.calls, ["start"])
         self.assertEqual(c.states, ["streaming"])
+
+
+class _FakeLiveStream:
+    """Live tap stream whose receiver-progress answers are scripted per check."""
+
+    _file_path = None
+
+    def __init__(self, progress: list[bool]):
+        self.progress = list(progress)
+
+    def playback_url(self):
+        return "http://host/stream.wav"
+
+    async def wait_for_live_progress(self, since, timeout):
+        return self.progress.pop(0)
+
+
+def _make_paused_live_controller(backend, progress):
+    c = _make_controller(backend)
+    c.stream = _FakeLiveStream(progress)
+    c.state = "paused"
+    c.monitor_starts = 0
+
+    def _set_state(state, detail=""):
+        c.state = state
+        c.states.append(state)
+
+    def _start_monitor():
+        c.monitor_starts += 1
+
+    c.set_state = _set_state
+    c._start_monitor = _start_monitor
+    return c
+
+
+class ResumeVerificationTests(unittest.TestCase):
+    def test_healthy_pause_resumes_without_restart(self):
+        """Receiver still pulling audio -> plain resume, no stream restart."""
+        backend = _FakeBackend(fail_times=0)
+        c = _make_paused_live_controller(backend, progress=[True])
+        asyncio.run(c.transport("resume"))
+
+        self.assertEqual(backend.calls, ["resume"])
+        self.assertEqual(c.states, ["streaming"])
+        self.assertEqual(c.monitor_starts, 1)
+
+    def test_idle_dropped_session_restarts_stream(self):
+        """Resume 'succeeds' but receiver isn't pulling -> start_stream revives it."""
+        backend = _FakeBackend(fail_times=0)
+        c = _make_paused_live_controller(backend, progress=[False, True])
+        asyncio.run(c.transport("resume"))
+
+        self.assertEqual(backend.calls, ["resume", "start"])
+        self.assertEqual(c.states[-1], "streaming")
+        self.assertEqual(c.monitor_starts, 1)
+
+    def test_restart_not_pulled_rebuilds_pipeline(self):
+        """Restart still not pulled -> release -> connect -> start, like re-selecting."""
+        backend = _FakeBackend(fail_times=0)
+        c = _make_paused_live_controller(backend, progress=[False, False])
+        asyncio.run(c.transport("resume"))
+
+        self.assertEqual(backend.calls,
+                         ["resume", "start", "release", "connect", "start"])
+        self.assertEqual(c.states[-1], "streaming")
+        self.assertEqual(c.monitor_starts, 1)
 
 
 if __name__ == "__main__":

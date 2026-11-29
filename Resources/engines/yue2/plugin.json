@@ -1,0 +1,60 @@
+{
+  "id": "yue2",
+  "name": "YuE2",
+  "version": "1.0.0",
+  "protocol": 1,
+  "description": "YuE2-3B song generation on this Mac: plans the song, writes it as tokens, then renders the audio.",
+  "capabilities": ["music.generate"],
+  "run": ["venv/bin/python3", "src/plugin.py", "serve"],
+  "python": "3.14.7",
+  "platform": {"os": "macos", "arch": "arm64", "min_os": "14.0"},
+  "license": {
+    "name": "CC BY-NC 4.0 (YuE2 weights), Apache-2.0 (engine code)",
+    "file": "LICENSE.txt",
+    "commercial_use": false,
+    "summary": "Non-commercial use only: the YuE2 model weights are CC BY-NC 4.0."
+  },
+  "models": [
+    {"repo": "vanch007/mlx-Yue2-3B", "revision": "5f7620e546fb3c6130a09a7e18172e3bb7aaeddb", "bytes": 7264033732},
+    {"repo": "m-a-p/YuE2-Vae", "revision": "152733a19ad43aa67e367f9b5503ef8075bb5126", "bytes": 531347703}
+  ],
+  "memory_estimate_bytes": 16000000000,
+  "engine": {
+    "family": "yue2",
+    "display_name": "YuE2-3B",
+    "description": "Plans the song, writes it as tokens, then renders the audio",
+    "icon": "music.quarternote.3",
+    "accent": "yellow",
+    "order": 20,
+    "prompt_format": "tagline",
+    "songwriter_key": "yue2",
+    "instrumental_tag": "[Instrumental]",
+    "lyric_tags": ["[Intro]", "[Verse]", "[Pre-Chorus]", "[Chorus]", "[Post-Chorus]", "[Bridge]", "[Instrumental]", "[Solo]", "[Outro]"],
+    "estimate": {"seconds_per_audio_second": 1.4, "typical_audio_sec": 210},
+    "max_duration_sec": 360,
+    "sample_rate": 48000,
+    "supports": {"lyrics": true, "instrumental": true, "seed": true, "duration": false},
+    "variants": [
+      {"id": "yue2:YuE2-3B-8bit", "name": "YuE2-3B (8-bit MLX)", "quantization": "8bit",
+       "repo_id": "vanch007/mlx-Yue2-3B", "weights_path": "vanch007/mlx-Yue2-3B",
+       "size_gb": 5.58, "recommended_min_ram_gb": 24, "recommended": true,
+       "required_file": "ar-8bit.safetensors", "options": {"precision": "8bit"}},
+      {"id": "yue2:YuE2-3B-bf16", "name": "YuE2-3B (BF16 MLX)", "quantization": "bf16",
+       "repo_id": "vanch007/mlx-Yue2-3B", "weights_path": "vanch007/mlx-Yue2-3B",
+       "size_gb": 7.26, "recommended_min_ram_gb": 48, "recommended": false,
+       "required_file": "ar-bf16.safetensors", "options": {"precision": "bf16"}}
+    ],
+    "presets": {
+      "draft": {"steps": 8, "cot": "off"},
+      "default": {"steps": 32, "cot": "full", "guidance": 1.0},
+      "quality": {"steps": 64, "cot": "full", "guidance": 1.0}
+    },
+    "controls": [
+      {"name": "steps", "label": "Steps", "type": "number", "min": 8, "max": 64, "step": 2, "default": 32},
+      {"name": "guidance", "label": "CFG scale", "type": "number", "min": 1.0, "max": 3.0, "step": 0.05, "default": 1.0},
+      {"name": "cot", "label": "Planning", "type": "choice", "values": ["full", "melody", "off"], "default": "full"},
+      {"name": "precision", "label": "Precision", "type": "choice", "values": ["bf16", "8bit"], "default": "bf16"},
+      {"name": "abc", "label": "ABC score", "type": "text"}
+    ]
+  }
+}
