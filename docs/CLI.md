@@ -100,10 +100,13 @@ A simple way to follow a run is to filter with `jq`:
 "$PY" "$STUDIO" loras install --family minimax_music3 --file /path/to/adapter.safetensors --name "My adapter"
 "$PY" "$STUDIO" generate --model yue2:YuE2-3B-bf16 --caption "qtstrm, quiet storm" \
   --lora 'yue2:<sha256 from loras list>' --lora-strength ar=1.0 --lora-strength nar=0.8
+"$PY" "$STUDIO" loras install-particle-pack --family yue2
+"$PY" "$STUDIO" generate --model yue2:YuE2-3B-bf16 --caption "acoustic soul" \
+  --particle 'yue2:<particle sha256 from loras list>' --particle-strength 0.4
 "$PY" "$STUDIO" loras remove 'yue2:<sha256 from loras list>'
 ```
 
-Installation copies and validates the file into `$MUSICSTUDIO_HOME/loras`; the source is never removed. One adapter can be used per render. Unspecified covered stages default to `1.0`; strengths are between `0` and `2`, and at least one must be nonzero. Removal does not delete history or audio, but queued jobs using the removed adapter fail unless the same file is reinstalled first.
+Installation copies and validates weights in `$MUSICSTUDIO_HOME/loras`; the source is never removed. A render can use one regular LoRA and one Particle Effect together. Regular LoRA strengths are between `0` and `2`, with at least one nonzero stage. Particle strength is between `0` (off) and `1`, and the effect does not change the prompt. Unspecified strengths default to `1.0`. Removing weights leaves audio and history intact, but queued jobs using those weights fail unless they are reinstalled first.
 
 
 ### init

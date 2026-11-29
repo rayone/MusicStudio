@@ -30,21 +30,5 @@
     },
     "license": "CC BY-NC 4.0; attribute QTSTRM LoRAs to becausereasons.",
     "prompt_hint": "Start the style with qtstrm; try Full planning."
-  },
-  {
-    "catalog_id": "minimax-particle-female",
-    "id": "minimax_music3:38dbd81350f2e5e80aa94a84f2277a854d084c6917d109f537a889c51df35ce2",
-    "family": "minimax_music3",
-    "name": "Particle: Female",
-    "sha256": "38dbd81350f2e5e80aa94a84f2277a854d084c6917d109f537a889c51df35ce2",
-    "bytes": 15388872,
-    "stages": ["ar"],
-    "source": {
-      "repo": "ntc-ai/minimax-music3-particle-sliders",
-      "revision": "eca0b88d45794153dddbf365d54be51321d879bf",
-      "file": "comfyui/uni16-fresh-selected-v2/female_step1000_comfyui.safetensors"
-    },
-    "license": "MIT adapter; MiniMax Music 3 Community License applies to the base model.",
-    "prompt_hint": "Steers toward a female lead; start at strength 1.0."
   }
 ]

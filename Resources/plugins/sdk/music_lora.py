@@ -126,7 +126,7 @@ def inspect_adapter(path: Path, family: str) -> AdapterLayout:
 
 
 
-def validate_descriptor(descriptor, family):
+def validate_descriptor(descriptor, family, *, particle=False):
     """Validate a host descriptor before an engine loads a model."""
     import hashlib
     if not isinstance(descriptor, dict):
@@ -149,60 +149,87 @@ def validate_descriptor(descriptor, family):
     strengths = descriptor.get("strengths")
     if not isinstance(strengths, dict) or set(strengths) != set(layout.stages):
         raise ValueError("Invalid LoRA stages")
+    if particle and layout.stages != ("ar",):
+        raise ValueError("Particle Effects must target planning & tokens only")
+    maximum = 1 if particle else 2
     for value in strengths.values():
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 2:
-            raise ValueError("Invalid LoRA strength")
-    if not any(strengths.values()):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= maximum:
+            raise ValueError("Invalid adapter strength")
+    if not particle and not any(strengths.values()):
         raise ValueError("LoRA strengths cannot all be zero")
     if set(descriptor) - {"id", "name", "sha256", "path", "strengths", "source"}:
         raise ValueError("Invalid LoRA descriptor fields")
     return layout
+
+
+def request_layouts(params, family):
+    return {key: validate_descriptor(params[key], family, particle=key == "particle")
+            for key in ("lora", "particle") if params.get(key) is not None}
+
+
+def adapter_provenance(params, layouts):
+    return {key: {k: v for k, v in params[key].items() if k != "path"} for key in layouts}
+
+
 def bind_stage(model, layout: AdapterLayout, tensors: dict, stage: str, strength: float):
+    return bind_adapters(model, ((layout, tensors, strength),), stage)
+
+
+def bind_adapters(model, adapters, stage):
     """Atomically replace the projections of one stage; return originals for restoration."""
     import mlx.core as mx
     import mlx.nn as nn
 
-    if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not math.isfinite(strength) or not 0 <= strength <= 2:
-        raise ValueError("Invalid LoRA strength")
-    if stage not in layout.stages:
-        raise ValueError(f"Unsupported LoRA stage: {stage}")
-    if not strength:
-        return []
+    from collections import defaultdict
 
     class LoRALinear(nn.Module):
-        def __init__(self, base, a, b, scale):
+        def __init__(self, base, branches):
             super().__init__()
-            self.base, self.a, self.b, self.scale = base, a, b, scale
+            self.base = base
+            self.branches = branches
 
         def __call__(self, x):
             result = self.base(x)
-            residual = (x @ self.a.T) @ self.b.T
-            return result + (residual * self.scale).astype(result.dtype)
+            for a, b, scale in self.branches:
+                result = result + (((x @ a.T) @ b.T) * scale).astype(result.dtype)
+            return result
+
+    targets = defaultdict(list)
+    for layout, tensors, strength in adapters:
+        if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= strength <= 2:
+            raise ValueError("Invalid LoRA strength")
+        if stage not in layout.stages:
+            raise ValueError(f"Unsupported LoRA stage: {stage}")
+        if strength:
+            for p in layout.projections:
+                if p.stage == stage:
+                    targets[p.layer, p.block, p.projection].append((p, tensors, strength))
 
     replacements = []
-    for p in layout.projections:
-        if p.stage != stage:
-            continue
-        parent = getattr(model, 'model').layers[p.layer]
-        parent = getattr(parent, p.block)
-        original = getattr(parent, p.projection)
+    for (layer, block, projection), entries in targets.items():
+        parent = getattr(model.model.layers[layer], block)
+        original = getattr(parent, projection)
         if not isinstance(original, (nn.Linear, nn.QuantizedLinear)):
-            raise ValueError(f"Unsupported LoRA target: {p.block}.{p.projection}")
-        a, b = tensors[p.a], tensors[p.b][p.start:p.end]
+            raise ValueError(f"Unsupported LoRA target: {block}.{projection}")
+        branches = []
         out_dim = original.weight.shape[0]
         in_dim = (original.scales.shape[-1] * original.group_size
                   if isinstance(original, nn.QuantizedLinear) else original.weight.shape[-1])
-        if (in_dim, out_dim) != (a.shape[1], b.shape[0]):
-            raise ValueError(f"LoRA target shape mismatch: {p.block}.{p.projection}")
-        if not bool(mx.all(mx.isfinite(a)).item()) or not bool(mx.all(mx.isfinite(b)).item()):
-            raise ValueError("Nonfinite LoRA factors")
-        scale = strength * p.trained_scale
-        if p.alpha:
-            alpha = float(tensors[p.alpha].item())
-            scale = strength * alpha / p.rank
-        if not math.isfinite(scale):
-            raise ValueError("Nonfinite LoRA scale")
-        replacements.append((parent, p.projection, original, LoRALinear(original, a, b, scale)))
+        for p, tensors, strength in entries:
+            a = tensors[p.a]
+            b = tensors[p.b]
+            if p.start or p.end != b.shape[0]:
+                b = b[p.start:p.end]
+            if (in_dim, out_dim) != (a.shape[1], b.shape[0]):
+                raise ValueError(f"LoRA target shape mismatch: {block}.{projection}")
+            if not bool(mx.all(mx.isfinite(a)).item()) or not bool(mx.all(mx.isfinite(b)).item()):
+                raise ValueError("Nonfinite LoRA factors")
+            scale = (strength * float(tensors[p.alpha].item()) / p.rank if p.alpha
+                     else strength * p.trained_scale)
+            if not math.isfinite(scale):
+                raise ValueError("Nonfinite LoRA scale")
+            branches.append((a, b, scale))
+        replacements.append((parent, projection, original, LoRALinear(original, branches)))
     for parent, name, _, wrapper in replacements:
         setattr(parent, name, wrapper)
     return [(parent, name, original) for parent, name, original, _ in replacements]

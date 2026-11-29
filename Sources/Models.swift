@@ -818,6 +818,9 @@ struct MusicLoRAEntry: Codable, Identifiable, Sendable {
     let catalog_id: String?
     let installed: Bool
     let error: String?
+    let pack: String?
+
+    var particleName: String { name.hasPrefix("Particle: ") ? String(name.dropFirst("Particle: ".count)) : name }
 }
 
 public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
@@ -842,6 +845,7 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
     /// Measured length of the delivered file; `duration` is the requested length.
     public var audio_duration: Double?
     public var lora: MusicLoRAUse?
+    public var particle: MusicLoRAUse?
 
     public init(
         id: String,
@@ -863,7 +867,8 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
         user_rating: Double? = nil,
         title: String? = nil,
         audio_duration: Double? = nil,
-        lora: MusicLoRAUse? = nil
+        lora: MusicLoRAUse? = nil,
+        particle: MusicLoRAUse? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -885,6 +890,7 @@ public struct GenerationHistoryItem: Identifiable, Codable, Hashable {
         self.title = title
         self.audio_duration = audio_duration
         self.lora = lora
+        self.particle = particle
     }
 }
 
@@ -904,8 +910,9 @@ public struct QueueJobItem: Identifiable, Hashable {
     public var model: String
     public var error: String?
     public var lora: MusicLoRAUse?
+    public var particle: MusicLoRAUse?
 
-    public init(id: Int, batchId: String, status: String, position: Int, seed: Int, duration: Double, steps: Int, format: String, title: String, modelId: String, model: String, error: String? = nil, lora: MusicLoRAUse? = nil) {
+    public init(id: Int, batchId: String, status: String, position: Int, seed: Int, duration: Double, steps: Int, format: String, title: String, modelId: String, model: String, error: String? = nil, lora: MusicLoRAUse? = nil, particle: MusicLoRAUse? = nil) {
         self.id = id
         self.batchId = batchId
         self.status = status
@@ -919,6 +926,7 @@ public struct QueueJobItem: Identifiable, Hashable {
         self.model = model
         self.error = error
         self.lora = lora
+        self.particle = particle
     }
 }
 

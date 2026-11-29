@@ -410,15 +410,16 @@ public struct OutputAndHistoryView: View {
     }
 
     private func historyRow(_ item: GenerationHistoryItem, titleWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
+        let adapters = [item.lora, item.particle].compactMap { $0 }
+        return HStack(spacing: 0) {
             rowActions(item).padding(.horizontal, 4).frame(width: Col.actions)
             titleCell(item)
                 .padding(.horizontal, 4)
                 .frame(width: titleWidth, alignment: .leading)
-            Text(item.historyModelName + (item.lora.map { " + \($0.name)" } ?? ""))
+            Text(([item.historyModelName] + adapters.map(\.name)).joined(separator: " + "))
                 .foregroundColor(ModelFamily.of(modelId: item.model)?.accentColor ?? Theme.cyan)
                 .lineLimit(1)
-                .help(item.lora.map { "\($0.id) \($0.strengths)" } ?? item.model)
+                .help(([item.model] + adapters.map { "\($0.id) \($0.strengths)" }).joined(separator: "\n"))
                 .padding(.horizontal, 4)
                 .frame(width: Col.model, alignment: .leading)
             evaluationPill(item).frame(width: Col.eval, alignment: .leading)

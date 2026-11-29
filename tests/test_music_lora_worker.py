@@ -33,12 +33,16 @@ class ProvenanceTests(unittest.TestCase):
                    prefix + '.lora_B.weight': np.ones((1024, 1), np.float32)}, str(path))
         self.entry = music_loras.install(self.home, family='minimax_music3', file=path)
         self.selection = {'id': self.entry['id'], 'strengths': {'ar': 0.65}}
+        save_file({prefix + '.lora_A.weight': np.full((1, 4096), 2, np.float32),
+                   prefix + '.lora_B.weight': np.ones((1024, 1), np.float32)}, str(path))
+        self.particle_entry = music_loras.install(self.home, family='minimax_music3', file=path)
+        self.particle = {'id': self.particle_entry['id'], 'strengths': {'ar': 0.4}}
 
     def tearDown(self):
         self.con.close()
         self.tmp.cleanup()
 
-    def render(self, echo=True):
+    def render(self, echo=True, *, particle=None, echo_particle=True):
         def engine(**kwargs):
             params = kwargs['params']
             with wave.open(params['output_path'], 'wb') as output:
@@ -47,13 +51,19 @@ class ProvenanceTests(unittest.TestCase):
                 output.setframerate(8000)
                 output.writeframes(b'\0\0' * 800)
             used = {key: value for key, value in params['lora'].items() if key != 'path'}
-            return {'used': {'lora': used} if echo else {}, 'sidecar_files': []}
+            used = {'lora': used} if echo else {}
+            if particle and echo_particle:
+                used['particle'] = {key: value for key, value in params['particle'].items() if key != 'path'}
+            self.assertEqual(params['caption'], 'test')
+            return {'used': used, 'sidecar_files': []}
         with patch.object(studio, 'DEFAULT_HOME', self.home), patch.object(studio, 'OUTPUT_DIR', self.home / 'out'), \
              patch.object(studio, 'run_engine', side_effect=engine), patch.object(studio, 'analyze_audio', return_value={}), \
+             patch.object(music_loras, 'catalog', return_value=[self.particle_entry | {'pack': 'particle'}]), \
              patch.object(studio, 'normalize_audio_lufs', side_effect=ValueError('not needed')):
             return studio.generate_one(self.con, model_path='fixture', model_id='minimax_music3:MiniMax-Music3-mxfp8',
                                        family='minimax_music3', caption='test', lyrics='test', duration=1,
-                                       steps=2, guidance=1.0, seed=123, target_format='wav', lora=self.selection)
+                                       steps=2, guidance=1.0, seed=123, target_format='wav',
+                                       lora=self.selection, particle=particle)
 
     def test_matching_engine_provenance_persisted_and_tagged(self):
         item = self.render()
@@ -64,6 +74,22 @@ class ProvenanceTests(unittest.TestCase):
         tags = studio.read_audio_tags(item['output_file'])
         self.assertEqual(json.loads(tags['gen']['lora']), use)
         self.assertEqual(json.loads(tags['gen']['generation_params'])['lora'], use)
+
+    def test_both_adapters_are_tagged_and_saved_separately(self):
+        item = self.render(particle=self.particle)
+        row = self.con.execute('SELECT lora, particle FROM generations WHERE id=?', (item['id'],)).fetchone()
+        tagged = json.loads(studio.read_audio_tags(item['output_file'])['gen']['generation_params'])
+        for key, selection in (('lora', self.selection), ('particle', self.particle)):
+            use = json.loads(row[key])
+            self.assertEqual(use, tagged[key])
+            self.assertEqual(use, item[key])
+            self.assertEqual(use['id'], selection['id'])
+            self.assertEqual(use['strengths'], selection['strengths'])
+
+    def test_particle_not_echoed_cannot_masquerade_as_lora_only_take(self):
+        with self.assertRaisesRegex(ValueError, 'Engine did not apply the requested Particle Effect'):
+            self.render(particle=self.particle, echo_particle=False)
+        self.assertEqual(list((self.home / 'out').glob('*.wav')), [])
 
     def test_missing_engine_echo_never_persists_or_leaves_wav(self):
         before = self.con.execute('SELECT COUNT(*) FROM generations').fetchone()[0]
@@ -102,7 +128,7 @@ class ProvenanceTests(unittest.TestCase):
         db.execute('PRAGMA user_version = 16')
         db.commit()
         studio.apply_migrations(db)
-        self.assertEqual(db.execute('SELECT id, lora FROM generations').fetchall(), [(42, None)])
+        self.assertEqual(db.execute('SELECT id, lora, particle FROM generations').fetchall(), [(42, None, None)])
         db.close()
 
 

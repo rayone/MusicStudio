@@ -94,7 +94,7 @@ EMBEDDING_MODEL_ID = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
 #    leaving a half-migrated database.
 # ===========================================================================
 
-CURRENT_SCHEMA_VERSION = 17
+CURRENT_SCHEMA_VERSION = 18
 BACKUPS_DIR = DEFAULT_HOME / "backups"
 
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
@@ -206,6 +206,11 @@ def build_fts_index(con: sqlite3.Connection) -> None:
         ) kw ON kw.pid = p.id
     """)
     con.executescript(FTS_SYNC_TRIGGERS_SQL)
+
+@register_migration(17)
+def migration_v17_to_v18(con: sqlite3.Connection) -> None:
+    con.execute("ALTER TABLE generations ADD COLUMN particle TEXT")
+
 
 @register_migration(16)
 def migration_v16_to_v17(con: sqlite3.Connection) -> None:
@@ -2191,24 +2196,31 @@ def _read_text(path) -> str:
         return ""
 
 
-def generate_one(con: sqlite3.Connection, *, lora: dict | None = None, **kwargs) -> dict:
+def generate_one(con: sqlite3.Connection, *, lora: dict | None = None,
+                 particle: dict | None = None, **kwargs) -> dict:
     family = kwargs.get("family") or ((engine_for(kwargs.get("model_id", "")) or ("",))[0])
     found = engine_for(kwargs.get("model_id", "")) or (engine_for(family) if family else None)
-    if lora is not None and not (found and _engine_block(found[1]).get("lora_stages")):
+    if (lora is not None or particle is not None) and not (found and _engine_block(found[1]).get("lora_stages")):
         raise ValueError("The selected model does not support LoRAs")
-    with music_loras.resolve(DEFAULT_HOME, lora, family) as descriptor:
-        return _generate_one(con, lora_descriptor=descriptor, **kwargs)
+    with contextlib.ExitStack() as locks:
+        descriptors = {
+            key: locks.enter_context(music_loras.resolve(DEFAULT_HOME, selection, family, particle=key == "particle"))
+            for key, selection in (("lora", lora), ("particle", particle)) if selection is not None
+        }
+        if lora and particle and descriptors["lora"]["id"] == descriptors["particle"]["id"]:
+            raise ValueError("The same adapter cannot be selected as both LoRA and Particle Effect")
+        return _generate_one(con, adapter_descriptors=descriptors, **kwargs)
 
 
 def _generate_one(
     con: sqlite3.Connection, *, model_path: str, caption: str, lyrics: str,
+    adapter_descriptors: dict,
     duration: float, steps: int | None, guidance: float | None, seed: int,
     target_format: str, model_id: str = "", family: str = "",
     cot: str = "full", abc_file: str | None = None, extra_options: dict | None = None,
     prompt_id: int | None = None, job_id: int | None = None,
     index: int = 1, total: int = 1, title: str | None = None,
     genre: str | None = None, subgenre: str | None = None,
-    lora_descriptor: dict | None = None,
 ) -> dict:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -2270,15 +2282,19 @@ def _generate_one(
                 "seed": int(seed), "preset": "default", "options": options,
                 "max_duration_sec": float(duration), "model_dir": str(model_path),
                 "models_dir": str(MODELS_DIR), "output_path": str(wav_path),
-                **({"lora": lora_descriptor} if lora_descriptor else {})},
+                **adapter_descriptors},
     )
-    lora_used = {k: v for k, v in lora_descriptor.items() if k != "path"} if lora_descriptor else None
-    if lora_used is not None and (reply.get("used") or {}).get("lora") != lora_used:
+    adapters_used = {key: {k: v for k, v in descriptor.items() if k != "path"}
+                     for key, descriptor in adapter_descriptors.items()}
+    used = reply.get("used") or {}
+    mismatch = next((key for key, expected in adapters_used.items() if used.get(key) != expected), None)
+    if mismatch:
         wav_path.unlink(missing_ok=True)
         abc_path = wav_path.with_suffix(".abc")
         if str(abc_path) in (reply.get("sidecar_files") or []):
             abc_path.unlink(missing_ok=True)
-        raise ValueError("Engine did not apply the requested LoRA")
+        label = "LoRA" if mismatch == "lora" else "Particle Effect"
+        raise ValueError(f"Engine did not apply the requested {label}")
     engine_style = (reply.get("used") or {}).get("style", "")  # style line the engine reports, for replication
     for sidecar in reply.get("sidecar_files") or []:
         if str(sidecar).endswith(".abc") and Path(sidecar).is_file():
@@ -2356,7 +2372,7 @@ def _generate_one(
         "batch_id": prov.get("batch_id"),
         "songwriter_id": prov.get("songwriter_id"),
         "songwriter_revision": prov.get("songwriter_revision"),
-        "lora": lora_used,
+        **adapters_used,
     }
     # Requested genre (what the prompt asked for): the preset, else the job's Songwriter or
     # template genre. Written to TCON through the ID3v1 mapping and kept in TARGET_*.
@@ -2405,15 +2421,16 @@ def _generate_one(
                                    seed, duration, steps, guidance, format, output_file,
                                    sidecar_file, size_mb, elapsed_sec, timings,
                                    analysis, analyzed_at, created_at, title, take_number,
-                                   audio_duration, lora)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                   audio_duration, lora, particle)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (job_id, prompt_id, model_id or model_path, caption, lyrics,
          seed, duration, steps, guidance, target_format, final_output,
          str(sidecar_path) if sidecar_path else None, size_mb, elapsed, timings_json,
          analysis_json,
          (os.path.getmtime(final_output) if os.path.exists(final_output) else time.time()),
          time.time(), song_title, take_number, audio_duration,
-         json.dumps(lora_used, separators=(",", ":"), sort_keys=True) if lora_used else None),
+         *(json.dumps(adapters_used[key], separators=(",", ":"), sort_keys=True)
+           if key in adapters_used else None for key in ("lora", "particle"))),
     )
     gen_id = cur.lastrowid
     if job_id:
@@ -2441,7 +2458,7 @@ def _generate_one(
         "format": target_format,
         "size_mb": size_mb,
         "elapsed_sec": elapsed,
-        "lora": lora_used,
+        **adapters_used,
     }
     emit("complete", component="worker", level="info", output_file=final_output, format=target_format,
          size_mb=size_mb, elapsed_sec=elapsed, seed=seed,
@@ -2942,6 +2959,8 @@ def cmd_loras(args: argparse.Namespace) -> int:
         elif args.lora_command == "install":
             result = music_loras.install(DEFAULT_HOME, family=args.family, file=args.file,
                                          name=args.name, catalog_id=args.catalog)
+        elif args.lora_command == "install-particle-pack":
+            result = music_loras.install_particle_pack(DEFAULT_HOME, args.family)
         else:
             result = music_loras.remove(DEFAULT_HOME, args.id)
         print(json.dumps(result, ensure_ascii=False))
@@ -2972,6 +2991,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
             raise ValueError(f"Invalid LoRA strength: {item}") from error
     if strengths and not args.lora:
         raise ValueError("--lora-strength requires --lora")
+    if args.particle_strength is not None and not args.particle:
+        raise ValueError("--particle-strength requires --particle")
     guidance = args.guidance if args.guidance is not None else args.cfg_scale
 
     caption = args.caption or (args.style or "Indie pop acoustic")
@@ -2991,6 +3012,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
         abc_file=args.abc_file,
         title=args.title,
         lora={"id": args.lora, "strengths": strengths} if args.lora else None,
+        particle={"id": args.particle, "strengths": {"ar": 1.0 if args.particle_strength is None
+                                                    else args.particle_strength}} if args.particle else None,
     )
     return 0
 
@@ -3075,6 +3098,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 abc_file=params.get("abc_file"),
                 extra_options=params.get("options") if isinstance(params.get("options"), dict) else None,
                 lora=params.get("lora"),
+                particle=params.get("particle"),
                 prompt_id=row["prompt_id"],
                 job_id=row["id"],
                 index=done + 1,
@@ -3186,7 +3210,7 @@ def cmd_retag(args: argparse.Namespace) -> int:
     known = catalog_spellings(con)
     rows = con.execute(
         "SELECT id, job_id, model_id, seed, title, take_number, caption, sidecar_file, "
-        "output_file, created_at, lora FROM generations ORDER BY created_at"
+        "output_file, created_at, lora, particle FROM generations ORDER BY created_at"
     ).fetchall()
     updated = failed = missing = no_genre = 0
     songwriter_down = False
@@ -3215,10 +3239,11 @@ def cmd_retag(args: argparse.Namespace) -> int:
             "songwriter_id": prov.get("songwriter_id"),
             "songwriter_revision": prov.get("songwriter_revision"),
         }.items() if v not in (None, "")})
-        if row["lora"]:
-            gen["lora"] = json.loads(row["lora"])
-        else:
-            gen.pop("lora", None)
+        for key in ("lora", "particle"):
+            if row[key]:
+                gen[key] = json.loads(row[key])
+            else:
+                gen.pop(key, None)
         meta["gen"] = gen
         # Requested genre: the job, else Songwriter, else the genre named in the prompt.
         req = (prov.get("genre") or "", prov.get("subgenre") or "")
@@ -3763,6 +3788,9 @@ def build_parser() -> argparse.ArgumentParser:
     lora_install.add_argument("--name")
     lora_install.add_argument("--catalog")
     lora_install.set_defaults(func=cmd_loras)
+    particle_pack = lora_sub.add_parser("install-particle-pack")
+    particle_pack.add_argument("--family", choices=music_loras.FAMILIES, required=True)
+    particle_pack.set_defaults(func=cmd_loras)
     lora_remove = lora_sub.add_parser("remove")
     lora_remove.add_argument("id")
     lora_remove.set_defaults(func=cmd_loras)
@@ -3785,6 +3813,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--abc-file", default=None)
     p_gen.add_argument("--lora")
     p_gen.add_argument("--lora-strength", action="append", default=[], metavar="STAGE=VALUE")
+    p_gen.add_argument("--particle")
+    p_gen.add_argument("--particle-strength", type=float)
     p_gen.set_defaults(func=cmd_generate)
 
     # worker

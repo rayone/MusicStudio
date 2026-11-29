@@ -23,6 +23,7 @@ public class StudioViewModel: ObservableObject {
     @Published public var modelReasons: [String: String] = [:]
     @Published var musicLoRAs: [MusicLoRAEntry] = []
     @Published var selectedMusicLoRA: MusicLoRAUse?
+    @Published var selectedParticle: MusicLoRAUse?
     @Published var musicLoRABusy = false
     @Published var musicLoRAError: String?
     let musicLoRAQueue = DispatchQueue(label: "studio.music-lora.serial")
@@ -735,8 +736,7 @@ Sound of the future rolling through the land
     /// `takes` is the full revision list for the song id (already grouped by the caller).
     public func queueAllTakes(songId: String, title: String, takes: [Int]) {
         guard !takes.isEmpty else { return }
-        guard validateMusicLoRASelection() else { return }
-        let runLoRA = musicLoRASnapshot()
+        guard let adapters = adapterSnapshot() else { return }
 
         let runModel = selectedModel
         let family = selectedModelFamily
@@ -779,7 +779,7 @@ Sound of the future rolling through the land
                         "genre": song.resolvedGenre,
                         "subgenre": song.resolvedSubgenre
                     ]
-                    if let runLoRA { paramsObj["lora"] = runLoRA }
+                    paramsObj.merge(adapters) { _, snapshot in snapshot }
 
                     // Engines with an ABC control only: snapshot the take's own ABC score durably.
                     if usesAbc,
@@ -827,8 +827,7 @@ Sound of the future rolling through the land
     /// "queue all same-titled takes" both pass their distinct ids here.
     public func queueSongs(_ items: [(id: String, revision: Int, title: String)], label: String) {
         guard !items.isEmpty else { return }
-        guard validateMusicLoRASelection() else { return }
-        let runLoRA = musicLoRASnapshot()
+        guard let adapters = adapterSnapshot() else { return }
         // Mark them queued immediately so a second click cannot queue them twice.
         let keys = Set(items.map { "\($0.id):\($0.revision)" })
         songwriterQueuing.formUnion(keys)
@@ -875,7 +874,7 @@ Sound of the future rolling through the land
                         "genre": song.resolvedGenre,
                         "subgenre": song.resolvedSubgenre
                     ]
-                    if let runLoRA { paramsObj["lora"] = runLoRA }
+                    paramsObj.merge(adapters) { _, snapshot in snapshot }
 
                     if usesAbc,
                        !song.resolvedAbcScore.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -988,7 +987,10 @@ Sound of the future rolling through the land
 
     // MARK: - Model Configuration
     public func selectModel(id: String) {
-        if let family = ModelFamily.of(modelId: id), family != selectedModelFamily { selectedMusicLoRA = nil }
+        if let family = ModelFamily.of(modelId: id), family != selectedModelFamily {
+            selectedMusicLoRA = nil
+            selectedParticle = nil
+        }
         self.selectedModel = id
         UserDefaults.standard.set(id, forKey: "lastSelectedModel")
         if let family = ModelFamily.of(modelId: id) {
@@ -1604,8 +1606,7 @@ Sound of the future rolling through the land
     }
 
     private func enqueueCurrentParams(startWorker: Bool) {
-        guard validateMusicLoRASelection() else { return }
-        let runLoRA = musicLoRASnapshot()
+        guard let adapters = adapterSnapshot() else { return }
         let runCaption = caption
         let runLyrics = isInstrumental ? instrumentalLyrics : lyrics
         let runDuration = queuedDuration(for: selectedModelFamily)
@@ -1627,7 +1628,7 @@ Sound of the future rolling through the land
             "cot": runCot,
             "options": runOptions
         ]
-        if let runLoRA { paramsObj["lora"] = runLoRA }
+        paramsObj.merge(adapters) { _, snapshot in snapshot }
         if let title = selectedTemplate?.title, !title.isEmpty {
             paramsObj["title"] = title
         }
@@ -2059,6 +2060,7 @@ Sound of the future rolling through the land
             selectedModelFamily = family
         }
         selectedMusicLoRA = item.lora
+        selectedParticle = item.particle
 
         // Caption + lyrics from the recorded generation
         if !item.caption.isEmpty { self.caption = item.caption }

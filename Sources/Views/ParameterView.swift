@@ -257,11 +257,11 @@ public struct ParameterView: View {
                             Text("No LoRAs installed for this model").font(Theme.small).foregroundColor(Theme.comment)
                         }
                         Spacer()
-                        Button("Manage LoRAs…") { vm.settingsTab = .models; vm.showSettingsSheet = true }
+                        Button("Manage Adapters…") { vm.settingsTab = .models; vm.showSettingsSheet = true }
                             .buttonStyle(.link)
                     }
                     if let selected = vm.selectedMusicLoRA {
-                        if !vm.compatibleMusicLoRAs.contains(where: { $0.id == selected.id }) {
+                        if !vm.availableAdapters.contains(where: { $0.id == selected.id }) {
                             Text("\(selected.name) — unavailable").font(Theme.small).foregroundColor(Theme.red)
                         }
                         ForEach(selected.strengths.keys.sorted(), id: \.self) { stage in
@@ -276,6 +276,9 @@ public struct ParameterView: View {
                             Text(hint).font(Theme.small).foregroundColor(Theme.comment)
                         }
                     }
+                    if !vm.compatibleParticles.isEmpty || vm.selectedParticle != nil {
+                        particleRow
+                    }
                 }
             }
         }
@@ -283,6 +286,38 @@ public struct ParameterView: View {
         .background(Theme.bgFloat)
         .cornerRadius(8)
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
+    }
+}
+
+extension ParameterView {
+    private var particleRow: some View {
+        let selected = vm.selectedParticle
+        let entry = vm.compatibleParticles.first { $0.id == selected?.id }
+        let strength = selected?.strengths["ar"] ?? 0
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Particle Effect").font(Theme.smallBold)
+                Menu(entry?.particleName ?? (selected == nil ? "None" : "Unavailable")) {
+                    Button("None") { vm.selectParticle(nil) }
+                    ForEach(vm.compatibleParticles) { effect in
+                        Button(effect.particleName) { vm.selectParticle(effect) }
+                            .disabled(effect.id == vm.selectedMusicLoRA?.id)
+                    }
+                }
+                .accessibilityLabel("Particle Effect")
+                Slider(value: Binding(get: { vm.selectedParticle?.strengths["ar"] ?? 0 },
+                                      set: { vm.setParticleStrength($0) }), in: 0...1, step: 0.1)
+                    .disabled(entry == nil)
+                    .accessibilityLabel("Particle strength")
+                Text(String(format: "%.1f", strength)).font(Theme.mono)
+            }
+            if let hint = entry?.prompt_hint {
+                Text(hint).font(Theme.small).foregroundColor(Theme.comment)
+            } else if let selected {
+                Text("\(selected.name) — reinstall it or choose None.")
+                    .font(Theme.small).foregroundColor(Theme.red)
+            }
+        }
     }
 }
 

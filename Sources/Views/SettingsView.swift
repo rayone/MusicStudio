@@ -710,6 +710,7 @@ struct ModelsSettingsSection: View {
                     }
                     if EngineCatalog.spec(for: family)?.engine.lora_stages != nil {
                         Divider()
+                        ParticlePackView(vm: vm, family: family)
                         HStack {
                             Text("LoRAs").font(Theme.smallBold)
                             Spacer()
@@ -720,7 +721,7 @@ struct ModelsSettingsSection: View {
                         if let error = vm.musicLoRAError, !error.isEmpty {
                             Text(error).font(Theme.small).foregroundColor(Theme.red)
                         }
-                        ForEach(vm.musicLoRAs.filter { $0.family == family.rawValue }) { entry in
+                        ForEach(vm.musicLoRAs.filter { $0.family == family.rawValue && $0.pack == nil }) { entry in
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
                                     Text(entry.name).font(Theme.smallBold)

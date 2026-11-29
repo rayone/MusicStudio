@@ -11,7 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Resources' / 'plugins' / 'sdk'))
-from music_lora import AdapterLayout, Projection, bind_stage
+from music_lora import AdapterLayout, Projection, bind_adapters, bind_stage
 from music_lora import inspect_adapter
 
 
@@ -47,9 +47,11 @@ def check(projection):
     b = mx.array([[0.3, 0.1], [-0.2, 0.4], [0.5, 0.2]])
     x = mx.arange(width, dtype=mx.float32).reshape(1, width) / width
     original = model.model.layers[0].self_attn.q_proj
-    expected = original(x) + 0.7 * ((x @ a.T) @ b.T)
+    expected = original(x) + 0.7 * ((x @ a.T) @ b.T) + 0.4 * ((x @ a.T) @ b[::-1].T)
     p = Projection('ar', 0, 'self_attn', 'q_proj', 'a', 'b', None, 2, 0, 3, 1.0)
-    changes = bind_stage(model, AdapterLayout('minimax_music3', (p,)), {'a': a, 'b': b}, 'ar', 0.7)
+    layout = AdapterLayout('minimax_music3', (p,))
+    changes = bind_adapters(model, [(layout, {'a': a, 'b': b}, 0.7),
+                                    (layout, {'a': a, 'b': b[::-1]}, 0.4)], 'ar')
     actual = model.model.layers[0].self_attn.q_proj(x)
     assert bool(mx.allclose(actual, expected, atol=1e-5).item())
     for parent, name, base in changes:
@@ -61,21 +63,26 @@ def check(projection):
 def fixture_check(home, engine):
     models = Path(os.environ.get('MUSICSTUDIO_MODELS_DIR', Path.home() / '.MusicStudio/models'))
     if engine == 'minimax-music3':
-        from mlx_audio.music.utils import load_model
-        path = home / 'loras/minimax_music3/38dbd81350f2e5e80aa94a84f2277a854d084c6917d109f537a889c51df35ce2/adapter.safetensors'
-        layout = inspect_adapter(path, 'minimax_music3')
-        model = load_model(str(models / 'mlx-community/MiniMax-Music3-mxfp8'))
-        patches = bind_stage(model.language_model, layout, mx.load(str(path)), 'ar', 1.0)
-        try:
-            assert len(patches) == 144, len(patches)
-            results = list(model.generate('acoustic folk, female lead', lyrics='[verse]\nA light on the hill',
-                                          duration=1, steps=2, seed=4242))
-            assert results and results[0].sample_rate == 44100
-            assert results[0].audio.size > 0 and bool(mx.all(mx.isfinite(results[0].audio)).item())
-        finally:
-            for parent, name, original in patches:
-                setattr(parent, name, original)
-        print('MiniMax Particle real render passed')
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Resources/engines/minimax-music3/src'))
+        from plugin import Engine
+
+        class Job:
+            def progress(self, *_args, **_kwargs):
+                pass
+
+            def check(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as work:
+            request = {'output_path': str(Path(work) / 'audio.wav'),
+                       'model_dir': str(models / 'mlx-community/MiniMax-Music3-mxfp8'),
+                       'caption': 'acoustic folk', 'lyrics': '[verse]\nA light on the hill',
+                       'seed': 4242, 'max_duration_sec': 1, 'steps': 2}
+            request['particle'] = particle_descriptor(home, 'minimax_music3')
+            reply = Engine().generate(request, Job())
+            assert reply['used']['particle']['strengths'] == {'ar': 0.4}
+            check_audio(request['output_path'], 44100)
+        print('MiniMax MXFP8 Particle real render passed')
     else:
         digest = '67a48492d87949acb3e7abd70021d738e103587425173074e273669fc84f2156'
         directory = home / 'loras/yue2' / digest
@@ -87,7 +94,8 @@ def fixture_check(home, engine):
         with tempfile.TemporaryDirectory() as work:
             work = Path(work)
             desc = work / 'descriptor.json'
-            desc.write_text(json.dumps(descriptor))
+            particle = particle_descriptor(home, 'yue2')
+            desc.write_text(json.dumps({'lora': descriptor, 'particle': particle}))
             request = work / 'request.json'
             request.write_text(json.dumps({'generation_config': {'semantic': {'min_tokens': 25, 'max_tokens': 25}, 'ode_steps': 8}}))
             for precision in ('8bit', 'bf16'):
@@ -102,11 +110,9 @@ def fixture_check(home, engine):
                                check=True)
                 result = json.loads((output / 'result.json').read_text())
                 assert result['weights']['lora']['id'] == descriptor['id']
-                import soundfile as sf
-                audio, rate = sf.read(str(output / 'audio.flac'), always_2d=True)
-                import numpy as np
-                assert rate == 48000 and audio.shape[0] > 0 and audio.shape[1] == 2 and np.isfinite(audio).all()
-                print(f'YuE2 {precision} Quiet Storm real render passed')
+                assert result['weights']['particle']['strengths'] == {'ar': 0.4}
+                check_audio(output / 'audio.flac', 48000)
+                print(f'YuE2 {precision} Quiet Storm + Particle real render passed')
         from lyra.ar import load_ar
         native = home / 'loras/yue2/e408fd3148b75b1165f7ddbf63db575d83bb6402a0b5f876fcb767dbcb2c5414/adapter.safetensors'
         native_layout = inspect_adapter(native, 'yue2')
@@ -118,6 +124,27 @@ def fixture_check(home, engine):
             setattr(parent, name, original)
         print('YuE2 Instrumental native AR binding passed')
 
+
+
+def particle_descriptor(home, family):
+    rows = json.loads((Path(__file__).resolve().parents[1] / 'Resources/particle_catalog.json').read_text())
+    row = next(item for item in rows if item['family'] == family and item['name'] == 'Particle: Female')
+    directory = home / 'loras' / family / row['sha256']
+    return {key: row[key] for key in ('id', 'name', 'sha256', 'source')} | {
+        'strengths': {'ar': 0.4}, 'path': str(directory / 'adapter.safetensors')
+    }
+
+
+def check_audio(path, rate):
+    import wave
+    if Path(path).suffix == '.wav':
+        with wave.open(str(path)) as audio:
+            assert audio.getframerate() == rate and audio.getnchannels() == 2 and audio.getnframes() > 0
+    else:
+        import numpy as np
+        import soundfile as sf
+        audio, sample_rate = sf.read(str(path), always_2d=True)
+        assert sample_rate == rate and audio.shape[0] > 0 and audio.shape[1] == 2 and np.isfinite(audio).all()
 
 
 def main():

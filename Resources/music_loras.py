@@ -5,7 +5,6 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -22,7 +21,9 @@ _ID = re.compile(r'^(yue2|minimax_music3):([0-9a-f]{64})$')
 
 
 def catalog():
-    return json.loads(Path(__file__).with_name('music_lora_catalog.json').read_text())
+    directory = Path(__file__).parent
+    return (json.loads((directory / 'music_lora_catalog.json').read_text())
+            + json.loads((directory / 'particle_catalog.json').read_text()))
 
 
 def _parse_id(identifier):
@@ -78,6 +79,11 @@ def install(home, *, family=None, file=None, name=None, catalog_id=None):
         if entry is None:
             raise ValueError(f'Unknown LoRA catalog ID: {catalog_id}')
         family = entry['family']
+        try:
+            return _read(home, entry['id'], verify=True)
+        except ValueError:
+            # A missing file or damaged installation needs a fresh validated copy.
+            pass
     else:
         entry = None
         if family not in FAMILIES or file is None:
@@ -116,9 +122,26 @@ def install(home, *, family=None, file=None, name=None, catalog_id=None):
         with _lock(home, family, digest, True):
             destination = directory / digest
             if destination.exists():
-                return _read(home, metadata['id'], verify=True)
+                try:
+                    return _read(home, metadata['id'], verify=True)
+                except ValueError:
+                    retired = Path(temporary) / 'damaged'
+                    os.rename(destination, retired)
+                    try:
+                        os.rename(staging, destination)
+                    except OSError:
+                        os.rename(retired, destination)
+                        raise
+                    return metadata
             os.rename(staging, destination)
         return metadata
+
+
+def install_particle_pack(home, family):
+    entries = [row for row in catalog() if row['family'] == family and row.get('pack') == 'particle']
+    if not entries:
+        raise ValueError(f'No Particle Effects pack for {family}')
+    return [install(home, catalog_id=row['catalog_id']) for row in entries]
 
 
 def _read(home, identifier, *, verify):
@@ -159,7 +182,7 @@ def list_loras(home):
                 continue
             try:
                 row = _read(home, identifier, verify=True)
-                rows[identifier] = dict(rows.get(identifier, {}), **row, installed=True)
+                rows[identifier] = row | rows.get(identifier, {}) | {'installed': True}
             except ValueError as error:
                 try:
                     name = json.loads((child / 'adapter.json').read_text()).get('name') or child.name[:12]
@@ -184,7 +207,7 @@ def remove(home, identifier):
 
 
 @contextmanager
-def resolve(home, selection, family):
+def resolve(home, selection, family, *, particle=False):
     """Hold the shared lock until generation has finished using the weights."""
     if selection is None:
         yield None
@@ -197,16 +220,20 @@ def resolve(home, selection, family):
         raise ValueError('LoRA is incompatible with selected model')
     with _lock(home, family, digest, False):
         metadata = _read(home, identifier, verify=True)
+        if particle and not any(row['id'] == identifier and row.get('pack') == 'particle' for row in catalog()):
+            raise ValueError('Not a Particle Effects adapter')
         supplied = selection.get('strengths', {})
         if not isinstance(supplied, dict) or set(supplied) - set(metadata['stages']):
             raise ValueError('Invalid LoRA stages')
         strengths = {}
+        maximum = 1 if particle else 2
         for stage in metadata['stages']:
             value = supplied.get(stage, 1.0)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 2:
-                raise ValueError('LoRA strengths must be finite numbers between 0 and 2')
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not 0 <= value <= maximum):
+                raise ValueError(f'Adapter strengths must be finite numbers between 0 and {maximum}')
             strengths[stage] = float(value)
-        if not any(strengths.values()):
+        if not particle and not any(strengths.values()):
             raise ValueError('LoRA strengths cannot all be zero')
         descriptor = {key: metadata[key] for key in ('id', 'name', 'sha256', 'source') if key in metadata}
         descriptor['strengths'] = strengths

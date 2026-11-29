@@ -99,8 +99,9 @@ public struct QueuePopoverView: View {
                                                 .padding(.vertical, 1)
                                                 .background((isFailed ? Theme.red : (isRunning ? Theme.green : Theme.blue)).opacity(0.15))
                                                 .cornerRadius(3)
-                                            Text(job.model + (job.lora.map { " + \($0.name)" } ?? ""))
-                                                .help(job.lora.map { "\($0.id) \($0.strengths)" } ?? job.modelId)
+                                            let adapters = [job.lora, job.particle].compactMap { $0 }
+                                            Text(([job.model] + adapters.map(\.name)).joined(separator: " + "))
+                                                .help(([job.modelId] + adapters.map { "\($0.id) \($0.strengths)" }).joined(separator: "\n"))
                                                 .font(Theme.small)
                                                 .foregroundColor(Theme.comment)
                                         }

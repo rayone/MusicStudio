@@ -506,11 +506,12 @@ public class DB {
         let titleColumn = _hasGenerationColumn("title") ? "g.title" : "NULL"
         let audioDurationColumn = _hasGenerationColumn("audio_duration") ? "g.audio_duration" : "NULL"
         let loraColumn = _hasGenerationColumn("lora") ? "g.lora" : "NULL"
+        let particleColumn = _hasGenerationColumn("particle") ? "g.particle" : "NULL"
         let query = """
             SELECT g.id, g.model_id, g.caption, g.lyrics, g.seed, g.duration, g.steps,
                    g.format, g.output_file, g.sidecar_file, g.size_mb, g.elapsed_sec,
                    g.created_at, g.guidance, \(evaluationColumns), \(analysisColumn), \(ratingColumn),
-                   \(titleColumn), \(audioDurationColumn), \(loraColumn)
+                   \(titleColumn), \(audioDurationColumn), \(loraColumn), \(particleColumn)
             FROM generations g
             \(evaluationJoin)
             ORDER BY g.created_at DESC
@@ -601,7 +602,8 @@ public class DB {
                     user_rating: sqlite3_column_type(stmt, 30) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 30),
                     title: title,
                     audio_duration: sqlite3_column_type(stmt, 32) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 32),
-                    lora: optText(33).flatMap { try? JSONDecoder().decode(MusicLoRAUse.self, from: Data($0.utf8)) }
+                    lora: optText(33).flatMap { try? JSONDecoder().decode(MusicLoRAUse.self, from: Data($0.utf8)) },
+                    particle: optText(34).flatMap { try? JSONDecoder().decode(MusicLoRAUse.self, from: Data($0.utf8)) }
                 ))
             }
         }
@@ -700,6 +702,7 @@ public class DB {
                 var steps = 30
                 var fmt = "mp3"
                 var lora: MusicLoRAUse?
+                var particle: MusicLoRAUse?
                 if let d = paramsJson.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     dur = obj["duration"] as? Double ?? 40.0
@@ -707,6 +710,10 @@ public class DB {
                     fmt = obj["format"] as? String ?? "mp3"
                     if let value = obj["lora"], let data = try? JSONSerialization.data(withJSONObject: value) {
                         lora = try? JSONDecoder().decode(MusicLoRAUse.self, from: data)
+                    }
+                    if let value = obj["particle"] as? [String: Any],
+                       let data = try? JSONSerialization.data(withJSONObject: value) {
+                        particle = try? JSONDecoder().decode(MusicLoRAUse.self, from: data)
                     }
                 }
 
@@ -724,7 +731,7 @@ public class DB {
                     title: String(title.prefix(60)),
                     modelId: model,
                     model: model.components(separatedBy: ":").last ?? model,
-                    error: optText(8), lora: lora
+                    error: optText(8), lora: lora, particle: particle
                 ))
             }
         }

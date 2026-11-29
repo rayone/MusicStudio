@@ -140,16 +140,12 @@ class Engine:
         lyrics = str(params.get("lyrics") or "").strip()
         instrumental = bool(params.get("instrumental")) or not lyrics
         lyrics = INSTRUMENTAL if instrumental else lyrics
-        descriptor = params.get("lora")
-        layout = None
-        if descriptor is not None:
-            try:
-                layout = music_lora.validate_descriptor(descriptor, "minimax_music3")
-            except FileNotFoundError as error:
-                raise rpc.PluginError(rpc.NOT_SET_UP, rpc.short_message(error)) from error
-            except (ValueError, OSError) as error:
-                raise rpc.PluginError(rpc.INVALID_PARAMS, rpc.short_message(error)) from error
-
+        try:
+            layouts = music_lora.request_layouts(params, "minimax_music3")
+        except FileNotFoundError as error:
+            raise rpc.PluginError(rpc.NOT_SET_UP, rpc.short_message(error)) from error
+        except (ValueError, OSError) as error:
+            raise rpc.PluginError(rpc.INVALID_PARAMS, rpc.short_message(error)) from error
 
         started = time.monotonic()
         job.progress("load", None)
@@ -202,10 +198,14 @@ class Engine:
         ar_module.ar_one_frame = one_frame_with_progress
         patches = []
         try:
-            if layout is not None:
+            if layouts:
                 try:
-                    patches = music_lora.bind_stage(self.model.language_model, layout, mx.load(descriptor["path"]),
-                                                    "ar", descriptor["strengths"]["ar"])
+                    patches = music_lora.bind_adapters(
+                        self.model.language_model,
+                        ((layout, mx.load(params[key]["path"]), params[key]["strengths"]["ar"])
+                         for key, layout in layouts.items() if params[key]["strengths"]["ar"]),
+                        "ar",
+                    )
                 except (ValueError, KeyError, AttributeError) as error:
                     raise rpc.PluginError(rpc.JOB_FAILED, rpc.short_message(error)) from error
             results = list(self.model.generate(caption, lyrics=lyrics, duration=duration,
@@ -238,7 +238,7 @@ class Engine:
             "truncated": False,
             "used": {"steps": settings["steps"], "guidance": settings["guidance"], "max_duration_sec": duration,
                      "prompt_tokens": tokens, "lyric_lines_dropped": dropped, "lyrics": lyrics,
-                     **({"lora": {k: v for k, v in descriptor.items() if k != "path"}} if descriptor else {})},
+                     **music_lora.adapter_provenance(params, layouts)},
             "stages": {"load": round(loaded - started, 2),
                        **{k: round(v, 2) for k, v in stage_times.items()}},
             "sidecar_files": [],
