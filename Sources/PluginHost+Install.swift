@@ -11,8 +11,22 @@ extension PluginHost {
     /// over a normal session, which downloads its weights or reuses them from `importFrom`.
     /// A failed install leaves no version folder behind; partly downloaded weights in `data/`
     /// are kept so a retry resumes.
-    func install(_ manifest: Manifest, importFrom: URL? = nil) {
+    /// Updates already-installed plugins when a newer version ships in the app bundle and its
+    /// licence does not introduce a new non-commercial acceptance requirement.
+    func updateInstalledPlugins() {
+        for manifest in bundled {
+            guard let current = installed[manifest.id],
+                  current.version != manifest.version,
+                  manifest.license.commercial_use || !current.license.commercial_use
+            else { continue }
+            install(manifest, keepEnabledState: true)
+        }
+    }
+
+    func install(_ manifest: Manifest, importFrom: URL? = nil, keepEnabledState: Bool = false,
+                 onComplete: ((Bool) -> Void)? = nil) {
         if case .installing = activity[manifest.id] { return }
+        let wasEnabled = enabled.contains(manifest.id)
         activity[manifest.id] = .installing(stage: "Preparing", fraction: nil)
         log("Installing \(manifest.name) \(manifest.version)")
         Task { [weak self] in
@@ -21,13 +35,17 @@ extension PluginHost {
                 try await self.performInstall(manifest, importFrom: importFrom)
                 self.activity[manifest.id] = nil
                 self.refresh()
-                self.setEnabled(manifest.id, true)
+                self.setEnabled(manifest.id, keepEnabledState ? wasEnabled : true)
                 self.log("Installed \(manifest.name) \(manifest.version)")
+                self.pumpJobs()
+                onComplete?(true)
             } catch {
                 let message = (error as? InstallError)?.message ?? error.localizedDescription
                 self.activity[manifest.id] = .failed(message)
                 self.log("Installing \(manifest.name) failed: \(message)", error: true)
                 self.refresh()
+                self.pumpJobs()
+                onComplete?(false)
             }
         }
     }
@@ -57,12 +75,22 @@ extension PluginHost {
             try fm.copyItem(at: source, to: staging)
             try fm.copyItem(at: bundleRoot.appendingPathComponent("sdk/plugin_rpc.py"),
                             to: staging.appendingPathComponent("src/plugin_rpc.py"))
-            stage(manifest, "Creating Python environment")
             let venv = staging.appendingPathComponent("venv", isDirectory: true)
-            try await runTool(uv, ["venv", "--python", manifest.python ?? SetupManager.pythonVersion, venv.path])
-            stage(manifest, "Installing Python packages")
-            try await runTool(uv, ["pip", "install", "--python", venv.appendingPathComponent("bin/python3").path,
-                                   "-r", staging.appendingPathComponent("requirements.txt").path])
+            let pythonVer = manifest.python ?? SetupManager.pythonVersion
+            if let existingVenv = reusableVenv(in: pluginDir, matching: staging, python: pythonVer),
+               (try? fm.copyItem(at: existingVenv, to: venv)) != nil {
+                stage(manifest, "Reusing Python environment")
+            } else {
+                try? fm.removeItem(at: venv)
+                stage(manifest, "Creating Python environment")
+                try await runTool(uv, ["venv", "--python", pythonVer, venv.path])
+                stage(manifest, "Installing Python packages")
+                let py = venv.appendingPathComponent("bin/python3").path
+                let req = staging.appendingPathComponent("requirements.txt").path
+                if (try? await runTool(uv, ["pip", "install", "--offline", "--python", py, "-r", req])) == nil {
+                    try await runTool(uv, ["pip", "install", "--python", py, "-r", req])
+                }
+            }
             stop(manifest.id)
             try? fm.removeItem(at: final)
             try fm.moveItem(at: staging, to: final)
@@ -75,6 +103,10 @@ extension PluginHost {
         } catch {
             try? fm.removeItem(at: final)
             throw error
+        }
+        for old in (try? fm.contentsOfDirectory(at: pluginDir, includingPropertiesForKeys: nil)) ?? []
+        where ![manifest.version, "data"].contains(old.lastPathComponent) && !old.lastPathComponent.hasPrefix(".") {
+            try? fm.removeItem(at: old)
         }
     }
 
@@ -107,6 +139,28 @@ extension PluginHost {
     /// "download model.safetensors" -> "Download model.safetensors".
     private static func describe(_ stage: String) -> String {
         stage.isEmpty ? "Working" : stage.prefix(1).uppercased() + stage.dropFirst()
+    }
+
+    /// Reuses an installed sibling plugin venv when Python and requirements.txt match byte-for-byte.
+    private func reusableVenv(in pluginDir: URL, matching staging: URL, python: String) -> URL? {
+        struct PythonManifest: Decodable { let python: String? }
+        let fm = FileManager.default
+        guard let targetReq = try? Data(contentsOf: staging.appendingPathComponent("requirements.txt")) else { return nil }
+        let entries = (try? fm.contentsOfDirectory(at: pluginDir, includingPropertiesForKeys: nil)) ?? []
+        for candidate in entries.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+            let name = candidate.lastPathComponent
+            if name == "data" || name.hasPrefix(".") { continue }
+            let venv = candidate.appendingPathComponent("venv", isDirectory: true)
+            guard fm.fileExists(atPath: venv.appendingPathComponent("bin/python3").path),
+                  let candReq = try? Data(contentsOf: candidate.appendingPathComponent("requirements.txt")),
+                  candReq == targetReq,
+                  let manifestData = try? Data(contentsOf: candidate.appendingPathComponent("plugin.json")),
+                  let oldManifest = try? JSONDecoder().decode(PythonManifest.self, from: manifestData),
+                  (oldManifest.python ?? SetupManager.pythonVersion) == python
+            else { continue }
+            return venv
+        }
+        return nil
     }
 
     /// Runs a command off the main thread; throws with the end of its output on failure.

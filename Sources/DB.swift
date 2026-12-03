@@ -84,6 +84,15 @@ public class DB {
 
     public func pendingJobCount() -> Int { queue.sync { _pendingJobCount() } }
     public func fetchQueueJobs() -> [QueueJobItem] { queue.sync { _fetchQueueJobs() } }
+    public func fetchQueueJob(id: Int) -> QueueJobRecord? { queue.sync { _fetchQueueJob(id: id) } }
+    @discardableResult
+    public func updateQueuedJob(id: Int, modelId: String, caption: String, lyrics: String,
+                                seed: Int, params: String) -> Bool {
+        queue.sync {
+            _updateQueuedJob(id: id, modelId: modelId, caption: caption,
+                             lyrics: lyrics, seed: seed, params: params)
+        }
+    }
     public func cancelJob(id: Int) { queue.sync { _cancelJob(id: id) } }
     public func dismissFailedJobs() { queue.sync { _dismissFailedJobs() } }
     public func deleteGeneration(id: String) { queue.sync { _deleteGeneration(id: id) } }
@@ -214,6 +223,59 @@ public class DB {
             return -1
         }
         return Int(sqlite3_last_insert_rowid(db))
+    }
+
+    private func _fetchQueueJob(id: Int) -> QueueJobRecord? {
+        let sql = "SELECT id, status, model_id, caption, lyrics, seed, params FROM jobs WHERE id = ?"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logDb(.error, "fetchQueueJob prepare failed", String(cString: sqlite3_errmsg(db)))
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, Int32(id))
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        func text(_ i: Int32) -> String {
+            guard let p = sqlite3_column_text(stmt, i) else { return "" }
+            return String(cString: p)
+        }
+        return QueueJobRecord(
+            id: Int(sqlite3_column_int(stmt, 0)),
+            status: text(1),
+            modelId: text(2),
+            caption: text(3),
+            lyrics: text(4),
+            seed: Int(sqlite3_column_int64(stmt, 5)),
+            paramsJson: text(6)
+        )
+    }
+
+    private func _updateQueuedJob(id: Int, modelId: String, caption: String, lyrics: String,
+                                  seed: Int, params: String) -> Bool {
+        let sql = """
+            UPDATE jobs
+            SET model_id = ?, caption = ?, lyrics = ?, seed = ?, params = ?
+            WHERE id = ? AND status = 'queued'
+        """
+        var stmt: OpaquePointer?
+        let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logDb(.error, "updateQueuedJob prepare failed", String(cString: sqlite3_errmsg(db)))
+            return false
+        }
+        sqlite3_bind_text(stmt, 1, modelId, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, caption, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, lyrics, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 4, Int64(seed))
+        sqlite3_bind_text(stmt, 5, params, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 6, Int32(id))
+        let rc = sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+        if rc != SQLITE_DONE {
+            logDb(.error, "updateQueuedJob update failed", String(cString: sqlite3_errmsg(db)))
+            return false
+        }
+        return sqlite3_changes(db) > 0
     }
 
     private func logDb(_ level: LogLevel, _ msg: String, _ detail: String = "") {
@@ -506,13 +568,14 @@ public class DB {
         let titleColumn = _hasGenerationColumn("title") ? "g.title" : "NULL"
         let audioDurationColumn = _hasGenerationColumn("audio_duration") ? "g.audio_duration" : "NULL"
         let loraColumn = _hasGenerationColumn("lora") ? "g.lora" : "NULL"
-        let particleColumn = _hasGenerationColumn("particle") ? "g.particle" : "NULL"
         let query = """
             SELECT g.id, g.model_id, g.caption, g.lyrics, g.seed, g.duration, g.steps,
                    g.format, g.output_file, g.sidecar_file, g.size_mb, g.elapsed_sec,
                    g.created_at, g.guidance, \(evaluationColumns), \(analysisColumn), \(ratingColumn),
-                   \(titleColumn), \(audioDurationColumn), \(loraColumn), \(particleColumn)
+                   \(titleColumn), \(audioDurationColumn), \(loraColumn),
+                   json_extract(j.params, '$.options.time_wish_sec')
             FROM generations g
+            LEFT JOIN jobs j ON j.id = g.job_id AND json_valid(j.params)
             \(evaluationJoin)
             ORDER BY g.created_at DESC
             LIMIT ?
@@ -602,9 +665,10 @@ public class DB {
                     user_rating: sqlite3_column_type(stmt, 30) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 30),
                     title: title,
                     audio_duration: sqlite3_column_type(stmt, 32) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 32),
-                    lora: optText(33).flatMap { try? JSONDecoder().decode(MusicLoRAUse.self, from: Data($0.utf8)) },
-                    particle: optText(34).flatMap { try? JSONDecoder().decode(MusicLoRAUse.self, from: Data($0.utf8)) }
+                    lora: optText(33).flatMap { try? JSONDecoder().decode(MusicLoRAUse.self, from: Data($0.utf8)) }
                 ))
+                results[results.count - 1].timeWishSeconds = sqlite3_column_type(stmt, 34) == SQLITE_NULL
+                    ? nil : sqlite3_column_double(stmt, 34)
             }
         }
         logDb(.debug, "Fetched generations history", "count=\(results.count) limit=\(limit)")
@@ -702,18 +766,15 @@ public class DB {
                 var steps = 30
                 var fmt = "mp3"
                 var lora: MusicLoRAUse?
-                var particle: MusicLoRAUse?
+                var timeWishSeconds: Double?
                 if let d = paramsJson.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     dur = obj["duration"] as? Double ?? 40.0
+                    timeWishSeconds = (obj["options"] as? [String: Any])?["time_wish_sec"] as? Double
                     steps = obj["steps"] as? Int ?? 30
                     fmt = obj["format"] as? String ?? "mp3"
                     if let value = obj["lora"], let data = try? JSONSerialization.data(withJSONObject: value) {
                         lora = try? JSONDecoder().decode(MusicLoRAUse.self, from: data)
-                    }
-                    if let value = obj["particle"] as? [String: Any],
-                       let data = try? JSONSerialization.data(withJSONObject: value) {
-                        particle = try? JSONDecoder().decode(MusicLoRAUse.self, from: data)
                     }
                 }
 
@@ -731,8 +792,9 @@ public class DB {
                     title: String(title.prefix(60)),
                     modelId: model,
                     model: model.components(separatedBy: ":").last ?? model,
-                    error: optText(8), lora: lora, particle: particle
+                    error: optText(8), lora: lora
                 ))
+                jobs[jobs.count - 1].timeWishSeconds = timeWishSeconds
             }
         }
         sqlite3_finalize(stmt)

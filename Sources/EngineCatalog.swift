@@ -92,8 +92,8 @@ struct EngineSpec: Decodable, Sendable {
 
     func control(_ name: String) -> Control? { engine.controls.first { $0.name == name } }
 
-    /// Controls with their own Create-tab field and job column; everything else is generic.
-    static let dedicatedControls: Set<String> = ["steps", "guidance", "cot", "abc", "precision"]
+    /// Controls with their own Create-tab field; everything else is generic.
+    static let dedicatedControls: Set<String> = ["steps", "guidance", "cot", "abc", "precision", "time_wish_sec"]
 
     /// Engine-specific controls the app has no dedicated field for (an ACE-Step scheduler, say):
     /// drawn generically in the Create tab and sent with each job as `options`.
@@ -121,11 +121,23 @@ struct EngineSpec: Decodable, Sendable {
     /// What the lyrics hold for an instrumental take.
     var instrumentalTag: String { engine.instrumental_tag ?? "[instrumental]" }
 
+    func isInstrumentalLyrics(_ lyrics: String) -> Bool {
+        let text = lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty || text.caseInsensitiveCompare(instrumentalTag) == .orderedSame
+    }
+
     /// Key of this engine's prompt in a Songwriter song's `engine_prompts`.
     var songwriterKey: String { engine.songwriter_key ?? engine.family }
 
     /// Duration slider range.
     var durationRange: ClosedRange<Double> { (engine.min_duration_sec ?? 10)...engine.max_duration_sec }
+
+    /// Zero (Auto) and missing values do not request a particular length.
+    func timeWish(_ seconds: Double?) -> Double? {
+        guard let maxSeconds = control("time_wish_sec")?.max,
+              let seconds, seconds.isFinite, seconds > 0 else { return nil }
+        return min(max(seconds.rounded(), 1), maxSeconds)
+    }
 
     /// Seconds one song takes, from the manifest's measured rate. Used until this Mac has
     /// history for the model.

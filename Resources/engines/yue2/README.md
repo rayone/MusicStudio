@@ -1,6 +1,6 @@
 # YuE2 engine
 
-YuE2-3B song generation (MLX), packaged as a music engine plugin (`docs/ENGINE_PLUGINS.md`). It plans the song, writes it as tokens and renders the audio. It ends each song itself, at up to about 6 minutes, so it has no Duration control.
+YuE2-3B song generation (MLX), packaged as a music engine plugin (`docs/ENGINE_PLUGINS.md`). It plans the song, writes it as tokens and renders the audio. It ends each song itself, at up to about 6 minutes. Instrumentals accept a Time wish as a prompt hint, not a hard limit.
 
 ## Presets
 

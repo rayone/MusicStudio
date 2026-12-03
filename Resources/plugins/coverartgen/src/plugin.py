@@ -1,15 +1,16 @@
-"""CoverArtGen plugin: reads a song file's tags, draws a square cover with Z-Image-Turbo,
-checks the drawing has no lettering and writes it into the file as its front cover.
+"""CoverArtGen plugin: reads a song file's tags (plus Songwriter context when linked), draws a
+square cover with Z-Image-Turbo, checks the drawing has no lettering or musical instruments,
+and writes it into the file as its front cover.
 
     plugin.py serve                       JSON-RPC session on stdin/stdout (what the host runs)
     plugin.py setup [--import-from DIR]   fetch and verify the pinned weights into data/
     plugin.py status                      is it ready
-    plugin.py cover.generate AUDIO [--seed N] [--size PX]
+    plugin.py cover.generate AUDIO [--seed N] [--size PX] [--songwriter-url URL]
                                           draw a cover and write it into AUDIO;
                                           stdout holds only the result JSON
 
-The prompt template, the art styles and the lettering check are set in config.toml
-(see README.md).
+The prompt template, style traditions, compositions, lighting palettes and checks are set in
+config.toml (see README.md).
 """
 from __future__ import annotations
 
@@ -31,12 +32,13 @@ import artifact  # noqa: E402
 import cover_tag  # noqa: E402
 import lettering as text_check  # noqa: E402
 import prompt as prompts  # noqa: E402
+import songwriter  # noqa: E402
 import tags  # noqa: E402
 import instruments  # noqa: E402
 
-VERSION = "1.1.0"
+VERSION = "1.2.2"
 STEPS = 9  # Z-Image-Turbo is distilled for 9 steps
-LORA_SCALE = 1.0  # strength of the Z-Aesthetic-Pro style LoRA
+LORA_SCALE = 0.85  # balanced Z-Aesthetic-Pro strength preserving cross-medium texture variety
 
 
 def _data_dir() -> Path:
@@ -80,21 +82,28 @@ class Painter:
             raise rpc.PluginError(rpc.INVALID_PARAMS, "size must be 256-2048 and a multiple of 16")
 
         config = prompts.load_config(self.data)
-        file_tags = tags.read(audio)
+        raw_tags = tags.read(audio)
+        file_tags = songwriter.enrich(
+            raw_tags,
+            url=params.get("songwriter_url"),
+            token=params.get("songwriter_token"),
+            config=config,
+        )
         built = prompts.build(file_tags, seed, config)  # -32002 before any drawing
         artifact.require_ready(self.data)
         attempts = max(1, int(config.get("lettering_attempts", 4)))
         min_confidence = float(config.get("lettering_min_confidence", 0.5))
-        instrument_limit = float(config.get("instrument_max_confidence", 0.05))
+        instrument_limit = float(config.get("instrument_max_confidence", 0.5))
 
         started = time.monotonic()
         job.progress("load", None)
         self.load()
+        cover: bytes | None = None
         rejected: list[list[str]] = []
         shown: list[list[str]] = []
         attempt_seed = seed
         for attempt in range(attempts):
-            attempt_seed = (seed + attempt) & 0x7FFFFFFF
+            attempt_seed = (seed + attempt * 7919) & 0x7FFFFFFF
             if attempt:
                 built = prompts.build(file_tags, attempt_seed, config)
             job.progress("draw", attempt / attempts, f"Attempt {attempt + 1} of {attempts}")
@@ -117,7 +126,10 @@ class Painter:
         result = {"schema": "cover.generate/2", "audio_path": str(audio),
                   "cover_written": False, "tag": None,
                   "prompt": built["prompt"], "art_style": built["art_style"],
-                  "style_family": built["style_family"], "seed": attempt_seed, "size": size,
+                  "style_family": built["style_family"],
+                  "composition": built.get("composition", ""),
+                  "lighting": built.get("lighting", ""),
+                  "seed": attempt_seed, "size": size,
                   "attempts": len(rejected) + (cover is not None), "lettering": rejected,
                   "instruments": shown,
                   "model": {"repo": artifact.REPO, "revision": artifact.REVISION,
@@ -149,6 +161,8 @@ def main() -> int:
     p_gen.add_argument("audio_path")
     p_gen.add_argument("--seed", type=int, default=0)
     p_gen.add_argument("--size", type=int, default=1024)
+    p_gen.add_argument("--songwriter-url", default=None)
+    p_gen.add_argument("--songwriter-token", default=None)
     args = parser.parse_args()
 
     data = _data_dir()
@@ -182,8 +196,13 @@ def main() -> int:
         return 0 if state["ready"] else 1
     if args.command == "setup":
         return rpc.run_once(proto, setup, {"import_from": args.import_from})
-    return rpc.run_once(proto, painter.generate, {"audio_path": args.audio_path, "seed": args.seed,
-                                                 "size": args.size})
+    return rpc.run_once(proto, painter.generate, {
+        "audio_path": args.audio_path,
+        "seed": args.seed,
+        "size": args.size,
+        "songwriter_url": args.songwriter_url,
+        "songwriter_token": args.songwriter_token,
+    })
 
 
 if __name__ == "__main__":

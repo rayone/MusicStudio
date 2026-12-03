@@ -20,7 +20,6 @@ public class StudioViewModel: ObservableObject {
     @Published public var availableModels: [String] = []
     @Published public var modelNames: [String: String] = [:]
     @Published var musicLoRAs: [MusicLoRAEntry] = []
-    @Published var selectedParticle: MusicLoRAUse?
     @Published var musicLoRABusy = false
     @Published var musicLoRAError: String?
     let musicLoRAQueue = DispatchQueue(label: "studio.music-lora.serial")
@@ -77,12 +76,19 @@ Sound of the future rolling through the land
         didSet {
             // Any manual edit (not a programmatic engine load) marks the score as user-owned
             if !isLoadingEngineScore {
-                abcScoreIsUserEdited = !abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasScore = !abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                abcScoreIsUserEdited = hasScore
+                if hasScore, cotMode == .off, engineSpec?.control("abc") != nil {
+                    cotMode = .melody
+                }
             }
         }
     }
     public var abcScoreIsUserEdited: Bool = false
-    private var isLoadingEngineScore: Bool = false
+    var isLoadingEngineScore: Bool = false
+    @Published public var coverLanguage: String = "auto"
+    @Published public var transcribeStatus: String? = nil
+    @Published public var isComposingScore: Bool = false
     // Lyrics Library (FR-006)
     @Published public var availableLyricSets: [LyricSet] = []
 
@@ -91,6 +97,7 @@ Sound of the future rolling through the land
     @Published public var duration: Double = 180.0 {
         didSet { if duration != oldValue { updatePreClickEta() } }
     }
+    @Published var timeWishSeconds: Double = 0
     @Published public var steps: Int = 30 {
         didSet { if steps != oldValue { updatePreClickEta() } }
     }
@@ -98,6 +105,8 @@ Sound of the future rolling through the land
     @Published public var cotMode: CoTMode = .full {
         didSet { if cotMode != oldValue { updatePreClickEta() } }
     }
+    /// Whether the selected engine supports symbolic ABC scores (shown on Create tab).
+    public var showsAbcEditor: Bool { engineSpec?.control("abc") != nil }
     /// The ABC score is consumed only by engines that list it (YuE2's symbolic planning).
     public var usesAbcScore: Bool { engineSpec?.control("abc") != nil && cotMode != .off }
     // Seed configuration (FR-010)
@@ -289,6 +298,18 @@ Sound of the future rolling through the land
     }
     @Published public var queueJobs: [QueueJobItem] = []
     @Published public var queuePending: Int = 0
+    /// Queued job currently loaded into the Create editor for live parameter editing.
+    @Published public var editingQueueJobId: Int? = nil
+    @Published public var editingQueueJobModified: Bool = false
+    var editingQueueJobOriginal: QueueJobRecord? = nil
+    var editingQueueJobPreservedTitle: String? = nil
+    var editingQueueJobLastAbcText: String = ""
+    var editingQueueJobLastAbcPath: String? = nil
+    var editingQueueJobSeed: Int = 0
+    var isLoadingQueueJob: Bool = false
+    var hasPendingQueueJobEdit: Bool = false
+    var queueEditSaveWorkItem: DispatchWorkItem? = nil
+    var queueEditCancellables = Set<AnyCancellable>()
     @Published public var songwriterSongs: [SongwriterSongSummary] = [] {
         didSet { songwriterListVersion &+= 1 }
     }
@@ -485,6 +506,10 @@ Sound of the future rolling through the land
     var workerInput: FileHandle?
     /// The Eval button's SongBench job, from queued until its result is recorded.
     @Published var evaluationToken: UUID?
+    /// Active SongTranscribe cover transcription job.
+    @Published var transcribeToken: UUID?
+    /// Active `studio.py plan` process for score-only composition.
+    var planProcess: Process?
     /// The SongBench job for the song the worker is waiting on.
     var postProcessToken: UUID?
     /// The "SongBench is not installed" warning was shown during this worker run.
@@ -566,6 +591,7 @@ Sound of the future rolling through the land
             }
         }
         self.observeNetAudioState()
+        self.observeQueueJobEdits()
         // The network audio sidecar, schema migration and queue resume start in
         // startEngineServices(), once the Python environment is ready.
 
@@ -671,8 +697,24 @@ Sound of the future rolling through the land
         }
     }
 
+    func deleteSongwriterSong(id: String) async throws {
+        guard !isLoadingSongwriter else { return }
+        isLoadingSongwriter = true
+        do {
+            try await SongwriterAPI.shared.deleteSong(id: id)
+        } catch {
+            isLoadingSongwriter = false
+            throw error
+        }
+        songwriterSongs.removeAll { $0.id == id }
+        if selectedSongwriterId == id { clearSongwriterSelection() }
+        isLoadingSongwriter = false
+        loadSongwriterSongs(allRevisions: true)
+    }
+
     public func importSongwriterSong(_ summary: SongwriterSongSummary, revision: Int? = nil) {
         guard !isLoadingSongwriter else { return }
+        if editingQueueJobId != nil { finishEditingQueueJob() }
         isLoadingSongwriter = true
         songwriterError = nil
         let targetRevision = revision ?? summary.revision
@@ -682,7 +724,8 @@ Sound of the future rolling through the land
                 caption = song.resolvedPrompt(for: engineSpec)
                 lyrics = song.resolvedLyrics(for: engineSpec)
                 isInstrumental = song.resolvedInstrumental
-                if let suggestedDuration = song.resolvedDurationSec, suggestedDuration > 0 {
+                timeWishSeconds = engineSpec?.timeWish(song.resolvedDurationSec) ?? 0
+                if engineSupportsDuration, let suggestedDuration = song.resolvedDurationSec, suggestedDuration > 0 {
                     duration = suggestedDuration
                 }
                 if engineSpec?.control("abc") != nil {
@@ -714,6 +757,7 @@ Sound of the future rolling through the land
     }
 
     /// Queue every take of a Songwriter song as one job each, under a shared batch.
+    /// A Songwriter batch gets each instrumental take's own wish, not the editor's.
     /// Each take is fetched individually so its own caption/lyrics/ABC are used.
     /// Honors the current model, duration, steps, guidance and output format.
     /// `takes` is the full revision list for the song id (already grouped by the caller).
@@ -730,7 +774,7 @@ Sound of the future rolling through the land
         let runGuidance = guidance
         let runFormat = outputFormat.rawValue
         let runCot = cotMode.rawValue
-        let runOptions = extraOptions.mapValues(\.jsonValue)
+        let runOptions = extraOptions
         let usesAbc = usesAbcScore
         let batchId = UUID().uuidString
         let shouldStart = !isGenerating
@@ -749,14 +793,16 @@ Sound of the future rolling through the land
                     let takeCaption = song.resolvedPrompt(for: spec)
                     let takeLyrics = song.resolvedInstrumental
                         ? (spec?.instrumentalTag ?? "[instrumental]") : song.resolvedLyrics(for: spec)
+                    let timeWish = Self.instrumentalTimeWish(spec: spec, lyrics: takeLyrics, seconds: song.resolvedDurationSec)
+                    let options = Self.queuedOptions(runOptions, timeWish: timeWish)
 
                     var paramsObj: [String: Any] = [
-                        "duration": runDuration,
+                        "duration": timeWish ?? runDuration,
                         "steps": runSteps,
                         "guidance": runGuidance,
                         "format": runFormat,
                         "cot": runCot,
-                        "options": runOptions,
+                        "options": options,
                         "songwriter_id": song.resolvedId,
                         "songwriter_revision": song.revision,
                         "songwriter_title": song.resolvedTitle,
@@ -826,7 +872,7 @@ Sound of the future rolling through the land
         let runGuidance = guidance
         let runFormat = outputFormat.rawValue
         let runCot = cotMode.rawValue
-        let runOptions = extraOptions.mapValues(\.jsonValue)
+        let runOptions = extraOptions
         let usesAbc = usesAbcScore
         let batchId = UUID().uuidString
         let shouldStart = !isGenerating
@@ -845,14 +891,16 @@ Sound of the future rolling through the land
                     let takeCaption = song.resolvedPrompt(for: spec)
                     let takeLyrics = song.resolvedInstrumental
                         ? (spec?.instrumentalTag ?? "[instrumental]") : song.resolvedLyrics(for: spec)
+                    let timeWish = Self.instrumentalTimeWish(spec: spec, lyrics: takeLyrics, seconds: song.resolvedDurationSec)
+                    let options = Self.queuedOptions(runOptions, timeWish: timeWish)
 
                     var paramsObj: [String: Any] = [
-                        "duration": runDuration,
+                        "duration": timeWish ?? runDuration,
                         "steps": runSteps,
                         "guidance": runGuidance,
                         "format": runFormat,
                         "cot": runCot,
-                        "options": runOptions,
+                        "options": options,
                         "songwriter_id": song.resolvedId,
                         "songwriter_revision": song.revision,
                         "songwriter_title": song.resolvedTitle,
@@ -907,6 +955,7 @@ Sound of the future rolling through the land
             selectModel(id: defaultModelId)
         }
         self.duration = defaultDuration
+        self.timeWishSeconds = 0
         // Steps, guidance and planning come from the engine's Default preset.
         applyModelDefaults(for: selectedModelFamily)
         self.outputFormat = defaultOutputFormat
@@ -974,9 +1023,6 @@ Sound of the future rolling through the land
     // MARK: - Model Configuration
     public func selectModel(id: String) {
         guard requireDownloadedModel(id) else { return }
-        if let family = ModelFamily.of(modelId: id), family != selectedModelFamily {
-            selectedParticle = nil
-        }
         self.selectedModel = id
         UserDefaults.standard.set(id, forKey: "lastSelectedModel")
         if let family = ModelFamily.of(modelId: id) {
@@ -1015,7 +1061,7 @@ Sound of the future rolling through the land
     /// scheduler, say). Filled from presets and sent with each job as `options`.
     @Published var extraOptions: [String: EngineValue] = [:]
 
-    /// False for engines that end the song themselves (YuE2): they get no Duration control.
+    /// False for engines that end the song themselves rather than taking a hard limit.
     var engineSupportsDuration: Bool { engineSpec?.engine.supports.duration ?? true }
 
     /// Starts a family from its engine's Default preset, with Duration kept in the engine's range.
@@ -1045,7 +1091,17 @@ Sound of the future rolling through the land
     private func applySettings(_ settings: [String: EngineValue]) {
         if let value = settings["steps"]?.number { steps = Int(value) }
         if let value = settings["guidance"]?.number { guidance = value }
-        if let value = settings["cot"]?.text, let mode = CoTMode(rawValue: value) { cotMode = mode }
+        if let value = settings["cot"]?.text, let mode = CoTMode(rawValue: value) {
+            let hasActiveUserScore = abcScoreIsUserEdited && !abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if mode == .off && hasActiveUserScore && engineSpec?.control("abc") != nil {
+                if cotMode == .off { cotMode = .melody }
+                appendLog(component: .abc, level: .info,
+                          message: "Kept Planning (\(cotMode.displayName)) so your active ABC score is not discarded",
+                          detail: "cot=\(cotMode.rawValue)")
+            } else {
+                cotMode = mode
+            }
+        }
         extraOptions = settings.filter { !EngineSpec.dedicatedControls.contains($0.key) }
     }
 
@@ -1059,11 +1115,22 @@ Sound of the future rolling through the land
         }
     }
 
-    /// The length a job records. Engines that set their own length record their cap, because
-    /// the Songwriter report requires a requested duration.
+    /// The base length a job records without a time wish. Engines that pick their own
+    /// length record their cap, because Songwriter requires a requested duration.
     func queuedDuration(for family: ModelFamily) -> Double {
         guard let spec = EngineCatalog.spec(for: family), !spec.engine.supports.duration else { return duration }
         return spec.engine.max_duration_sec
+    }
+
+    static func instrumentalTimeWish(spec: EngineSpec?, lyrics: String, seconds: Double?) -> Double? {
+        guard let spec, spec.isInstrumentalLyrics(lyrics) else { return nil }
+        return spec.timeWish(seconds)
+    }
+
+    static func queuedOptions(_ options: [String: EngineValue], timeWish: Double?) -> [String: Any] {
+        var result = options.mapValues(\.jsonValue)
+        result["time_wish_sec"] = timeWish
+        return result
     }
 
     /// The step count if the engine's Steps control allows it, else the engine's default.
@@ -1091,7 +1158,6 @@ Sound of the future rolling through the land
             if defaultModelId.isEmpty {
                 selectedModel = ""
                 selectedModelFamily = .primary
-                selectedParticle = nil
             } else {
                 selectModel(id: defaultModelId)
             }
@@ -1101,7 +1167,7 @@ Sound of the future rolling through the land
         updatePreClickEta()
     }
 
-    private func requireDownloadedModel(_ id: String) -> Bool {
+    func requireDownloadedModel(_ id: String) -> Bool {
         guard ModelCatalog.model(withId: id)?.isAvailableLocally == true else {
             statusText = "Download the model in Settings → Models & Weights first."
             return false
@@ -1592,6 +1658,7 @@ Sound of the future rolling through the land
     /// resumes processing after enqueue; while active it appends behind the running item.
     public func addToQueue() {
         guard requireDownloadedModel(selectedModel) else { return }
+        if editingQueueJobId != nil { finishEditingQueueJob() }
         let shouldStart = !isGenerating
         if isQueuePaused { setQueuePaused(false) }
         enqueueCurrentParams(startWorker: shouldStart)
@@ -1601,16 +1668,24 @@ Sound of the future rolling through the land
         guard let adapters = adapterSnapshot() else { return }
         let runCaption = caption
         let runLyrics = isInstrumental ? instrumentalLyrics : lyrics
-        let runDuration = queuedDuration(for: selectedModelFamily)
+        let timeWish = Self.instrumentalTimeWish(spec: engineSpec, lyrics: runLyrics, seconds: timeWishSeconds)
+        let runDuration = timeWish ?? queuedDuration(for: selectedModelFamily)
         let runSteps = steps
         let runGuidance = guidance
         let runFormat = outputFormat.rawValue
         let runModel = selectedModel
-        // The ABC score only feeds YuE2's symbolic CoT planning; with CoT Off (or any
-        // other family) the editor is hidden and the score is not sent.
-        let runAbc = (!usesAbcScore || abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? nil : abcScoreText
+        // If the user has an active custom/transcribed ABC score in YuE2 while Planning was set
+        // to Off, promote Planning to Melody so the score is rendered rather than silently dropped.
+        let trimmedAbc = abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if engineSpec?.control("abc") != nil, abcScoreIsUserEdited, !trimmedAbc.isEmpty, cotMode == .off {
+            cotMode = .melody
+            appendLog(component: .abc, level: .info,
+                      message: "Switched Planning from Off to Melody to render your ABC score",
+                      detail: "cot=melody")
+        }
+        let runAbc = (!usesAbcScore || trimmedAbc.isEmpty) ? nil : abcScoreText
         let runCot = cotMode.rawValue
-        let runOptions = extraOptions.mapValues(\.jsonValue)
+        let runOptions = Self.queuedOptions(extraOptions, timeWish: timeWish)
 
         var paramsObj: [String: Any] = [
             "duration": runDuration,
@@ -1868,13 +1943,28 @@ Sound of the future rolling through the land
                         currentNarStep = msg.step ?? currentNarStep
                         totalNarSteps = msg.total_steps ?? totalNarSteps
                         liveEtaString = "Step \(currentNarStep)/\(totalNarSteps)"
+                        let solver = (extraOptions["ode_method"]?.text ?? "midpoint").capitalized
                         // Stage telemetry is informational; the monotonic ticker owns ETA/progress.
-                        self.appendLog(component: .nar, level: .debug, message: msg.message ?? "Midpoint ODE flow step \(currentNarStep)/\(totalNarSteps)", detail: "step=\(currentNarStep)/\(totalNarSteps)")
+                        self.appendLog(component: .nar, level: .debug, message: msg.message ?? "\(solver) ODE flow step \(currentNarStep)/\(totalNarSteps)", detail: "step=\(currentNarStep)/\(totalNarSteps)")
                     } else if msg.stage == "vae" {
                         liveStage = "VAE"
                         statusText = "Decoding waveform audio..."
                         self.appendLog(component: .vae, level: .info, message: msg.message ?? "Decoding latents to final waveform", detail: "")
                     }
+                } else if msg.event == "plan_complete", let score = msg.abc {
+                    self.abcScoreText = score
+                    if let plannedSeed = msg.seed {
+                        self.lockedSeedString = String(plannedSeed)
+                        self.isSeedLocked = true
+                    }
+                    if let rawCot = msg.cot, let mode = CoTMode(rawValue: rawCot), mode != .off {
+                        self.cotMode = mode
+                    }
+                    let elapsed = msg.elapsed_sec ?? 0
+                    self.statusText = String(format: "Composed ABC score in %.1fs — edit if desired, then Add to Queue", elapsed)
+                    self.appendLog(component: .cot, level: .info,
+                                   message: "Composed symbolic ABC score (\(score.count) chars)",
+                                   detail: "seed=\(msg.seed ?? 0) elapsed=\(String(format: "%.1f", elapsed))s")
                 } else if msg.event == "post_process" {
                     handlePostProcess(msg)
                 } else if msg.event == "eval_complete" {
@@ -1980,6 +2070,7 @@ Sound of the future rolling through the land
     public func refreshQueueDepth() {
         self.queuePending = DB.shared.pendingJobCount()
         self.queueJobs = DB.shared.fetchQueueJobs()
+        self.reconcileEditingQueueJob()
         self.recomputeQueueEta()
         refreshSongwriterLocalState()
     }
@@ -2046,15 +2137,8 @@ Sound of the future rolling through the land
     /// Selecting a song in the media player restores its caption, lyrics, seed, model, params, and ABC score.
     public func loadFromHistory(_ item: GenerationHistoryItem) {
         guard requireDownloadedModel(item.model) else { return }
+        if editingQueueJobId != nil { finishEditingQueueJob() }
         selectModel(id: item.model)
-        if let legacy = item.lora, item.particle == nil,
-           legacy.strengths.count == 1, let strength = legacy.strengths["ar"], (0...1).contains(strength),
-           musicLoRAs.contains(where: { $0.id == legacy.id && $0.pack == "particle" }) {
-            selectedParticle = legacy
-        } else {
-            selectedParticle = item.particle
-            if item.lora != nil { statusText = "Loaded without the original LoRA. Create supports only Particle Effects." }
-        }
 
         // Caption + lyrics from the recorded generation
         if !item.caption.isEmpty { self.caption = item.caption }
@@ -2064,6 +2148,7 @@ Sound of the future rolling through the land
 
         // Params
         if engineSupportsDuration { self.duration = item.duration }
+        self.timeWishSeconds = engineSpec?.timeWish(item.timeWishSeconds) ?? 0
         self.steps = Self.validSteps(item.steps, for: selectedModelFamily)
         self.guidance = item.guidance
 

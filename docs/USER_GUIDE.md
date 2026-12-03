@@ -342,7 +342,8 @@ When YuE2 writes a score, it is saved next to the audio as `<name>.abc`. Use the
 | Parameter | Range | Default | What it affects |
 |---|---|---|---|
 | Steps | A slider in steps of 2 (MiniMax 2 to 30, YuE2 8 to 64), with the engine's presets marked on the track as Draft, Default and, where offered, Quality. Click a label to apply that preset. The header shows the preset name when the slider sits on one, and the step count. | Default | Draft is the engine's fastest settings that still give an audible test take (MiniMax 2 steps; YuE2 8 steps with planning off). Default is the model's own settings (MiniMax 30; YuE2 32). Quality, where offered, is the best setting within Draft time plus Default time (YuE2 64). Timings are in each engine's README under `Resources/engines/`. |
-| Duration | the engine's range (MiniMax 10 to 360 s), step 5 | from Settings > Defaults (factory 180 s) | The maximum length; songs usually come out shorter. Shown only for engines that take a length: YuE2 ends the song itself, at up to about 6 minutes. |
+| Duration | the engine's range (MiniMax 10 to 360 s), step 5 | from Settings > Defaults (factory 180 s) | The maximum length; songs usually come out shorter. Shown only for engines that take a hard limit. |
+| Time wish, YuE2 instrumentals | Auto or 1 to 360 s | Auto, or the imported Songwriter duration hint | Suggests a length without cutting off generation. YuE2 still decides when to end. |
 | Guidance, MiniMax | 1.0 to 3.0, step 0.05 | 1.7 | How strictly audio follows the prompt. Higher is more literal and can sound harsher. |
 | CFG scale, YuE2 | 1.0 to 3.0, step 0.05 | 1.0 | Same idea for YuE2. 1.0 is the model's native setting. |
 | Planning, YuE2 | Full, Melody Only, Off | Full | See [section 7](#7-cot-mode-and-abc-scores-yue2). |

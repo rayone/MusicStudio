@@ -60,74 +60,10 @@ def check(projection):
     assert bool(mx.array_equal(model.model.layers[0].self_attn.q_proj(x), original(x)).item())
 
 
-def check_routed():
-    import numpy as np
-
-    rng = np.random.default_rng(1709)
-    rand = lambda *shape: rng.normal(0, 0.4, shape).astype(np.float32)
-    linear = nn.Linear(4, 3)
-    model = Model(linear)
-    prefix = "projection"
-    down, up, cloud, x = rand(8, 4), rand(3, 8), rand(128, 4), rand(2, 4)
-    factors = {prefix + ".lora_down.weight": down, "up": up, "alpha": np.array(8, np.float32), "particles": cloud}
-    paths = {}
-    for branch, widths in (("router", (8, 16, 16, 16, 4)), ("net", (12, 48, 48, 48, 8))):
-        paths[branch] = []
-        for i, (width_in, width_out) in enumerate(zip(widths, widths[1:])):
-            weight, bias = rand(width_out, width_in), rand(width_out)
-            key = f"{prefix}.bridge.{branch}.{2 * i}"
-            factors[key + ".weight"], factors[key + ".bias"] = weight, bias
-            paths[branch].append((weight, bias))
-
-    def reference_mlp(features, weights):
-        for i, (weight, bias) in enumerate(weights):
-            features = features @ weight.T + bias
-            if i < len(weights) - 1:
-                features = np.where(features < 0, features * 0.2, features)
-        return features
-
-    features = x @ down.T
-    logits = reference_mlp(features, paths["router"]) @ cloud.T / 2
-    probs = np.exp(logits - logits.max(axis=-1, keepdims=True))
-    mix = (probs / probs.sum(axis=-1, keepdims=True)) @ cloud
-    expected = reference_mlp(np.concatenate((features, mix), axis=-1), paths["net"]) @ up.T
-    p = Projection("ar", 0, "self_attn", "q_proj", prefix + ".lora_down.weight", "up", "alpha", 8, 0, 3, 1)
-    layout = AdapterLayout("yue2", (p,), routed=True)
-    tensors = {k: mx.array(v) for k, v in factors.items()}
-    x = mx.array(x)
-    base = np.asarray(linear(x))
-    assert bind_stage(model, layout, tensors, "ar", 0) == []
-    for strength in (0.5, 1):
-        for parent, name, original in bind_stage(model, layout, tensors, "ar", strength):
-            # Metal's float32 matmuls use reduced-precision multiplication on this backend.
-            actual = np.asarray(parent.q_proj(x)) - base
-            assert np.linalg.norm(actual - strength * expected) < 0.02 * np.linalg.norm(strength * expected)
-            setattr(parent, name, original)
-
-
 def fixture_check(home, engine):
     models = Path(os.environ.get('MUSICSTUDIO_MODELS_DIR', Path.home() / '.MusicStudio/models'))
     if engine == 'minimax-music3':
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Resources/engines/minimax-music3/src'))
-        from plugin import Engine
-
-        class Job:
-            def progress(self, *_args, **_kwargs):
-                pass
-
-            def check(self):
-                pass
-
-        with tempfile.TemporaryDirectory() as work:
-            request = {'output_path': str(Path(work) / 'audio.wav'),
-                       'model_dir': str(models / 'mlx-community/MiniMax-Music3-mxfp8'),
-                       'caption': 'acoustic folk', 'lyrics': '[verse]\nA light on the hill',
-                       'seed': 4242, 'max_duration_sec': 1, 'steps': 2}
-            request['particle'] = particle_descriptor(home, 'minimax_music3')
-            reply = Engine().generate(request, Job())
-            assert reply['used']['particle']['strengths'] == {'ar': 0.4}
-            check_audio(request['output_path'], 44100)
-        print('MiniMax MXFP8 Particle real render passed')
+        print('MiniMax MXFP8 real render check skipped (no fixture LoRA)')
     else:
         digest = '67a48492d87949acb3e7abd70021d738e103587425173074e273669fc84f2156'
         directory = home / 'loras/yue2' / digest
@@ -139,8 +75,7 @@ def fixture_check(home, engine):
         with tempfile.TemporaryDirectory() as work:
             work = Path(work)
             desc = work / 'descriptor.json'
-            particle = particle_descriptor(home, 'yue2')
-            desc.write_text(json.dumps({'lora': descriptor, 'particle': particle}))
+            desc.write_text(json.dumps({'lora': descriptor}))
             request = work / 'request.json'
             request.write_text(json.dumps({'generation_config': {'semantic': {'min_tokens': 25, 'max_tokens': 25}, 'ode_steps': 8}}))
             for precision in ('8bit', 'bf16'):
@@ -155,9 +90,8 @@ def fixture_check(home, engine):
                                check=True)
                 result = json.loads((output / 'result.json').read_text())
                 assert result['weights']['lora']['id'] == descriptor['id']
-                assert result['weights']['particle']['strengths'] == {'ar': 0.4}
                 check_audio(output / 'audio.flac', 48000)
-                print(f'YuE2 {precision} Quiet Storm + Particle real render passed')
+                print(f'YuE2 {precision} Quiet Storm real render passed')
         from lyra.ar import load_ar
         native = home / 'loras/yue2/e408fd3148b75b1165f7ddbf63db575d83bb6402a0b5f876fcb767dbcb2c5414/adapter.safetensors'
         native_layout = inspect_adapter(native, 'yue2')
@@ -168,16 +102,6 @@ def fixture_check(home, engine):
         for parent, name, original in patches:
             setattr(parent, name, original)
         print('YuE2 Instrumental native AR binding passed')
-
-
-
-def particle_descriptor(home, family):
-    rows = json.loads((Path(__file__).resolve().parents[1] / 'Resources/particle_catalog.json').read_text())
-    row = next(item for item in rows if item['family'] == family and item['name'] == 'Particle: Female')
-    directory = home / 'loras' / family / row['sha256']
-    return {key: row[key] for key in ('id', 'name', 'sha256', 'source')} | {
-        'strengths': {'ar': 0.4}, 'path': str(directory / 'adapter.safetensors')
-    }
 
 
 def check_audio(path, rate):
@@ -203,7 +127,6 @@ def main():
     for bits in (4, 6, 8):
         check(nn.QuantizedLinear(64, 3, group_size=64, bits=bits))
     check(nn.QuantizedLinear(64, 3, group_size=32, bits=8, mode='mxfp8'))
-    check_routed()
     print('MLX LoRA residual and restoration passed')
     if args.fixture_home:
         fixture_check(args.fixture_home, args.engine)

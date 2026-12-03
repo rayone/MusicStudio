@@ -55,7 +55,7 @@ from output_naming import (
     resolve_generation_title,
 )
 from genre_tags import catalog_spellings, genre_from_caption, id3_genres
-from engine_runner import bundled_engines, engine_problem, run_engine
+from engine_runner import bundled_engines, engine_problem, run_engine, run_engine_plan
 from user_rating import validate_score, write_rating
 import music_loras
 
@@ -1298,6 +1298,54 @@ def render_for_model(con: sqlite3.Connection, prompt_id: int, model_id: str) -> 
 # Uses mlx_audio.dsp (ITU-R BS.1770 chain) with non-destructive backup
 # ===========================================================================
 
+def _read_wav_float64(wav_file: Path) -> tuple[Any, int, int]:
+    """Read an 8/16/24/32-bit PCM WAV into float64 in [-1, 1], returning (audio, rate, channels)."""
+    import wave
+    import numpy as np
+
+    with wave.open(str(wav_file), "rb") as w:
+        rate = w.getframerate()
+        ch = w.getnchannels()
+        sampwidth = w.getsampwidth()
+        nframes = w.getnframes()
+        frames = w.readframes(nframes)
+
+    if sampwidth == 1:
+        audio = (np.frombuffer(frames, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+    elif sampwidth == 2:
+        audio = np.frombuffer(frames, dtype="<i2").astype(np.float64) / 32768.0
+    elif sampwidth == 3:
+        raw = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)
+        int32_arr = (raw[:, 0].astype(np.int32) |
+                     (raw[:, 1].astype(np.int32) << 8) |
+                     (raw[:, 2].astype(np.int32) << 16))
+        int32_arr = (int32_arr ^ 0x800000) - 0x800000
+        audio = int32_arr.astype(np.float64) / 8388608.0
+    elif sampwidth == 4:
+        audio = np.frombuffer(frames, dtype="<i4").astype(np.float64) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+
+    if ch > 1:
+        audio = audio.reshape(-1, ch)
+    return audio, rate, ch
+
+
+def _write_pcm24_wav(wav_file: Path, audio: Any, rate: int, ch: int) -> None:
+    """Write float audio in [-1, 1] as 24-bit little-endian PCM WAV."""
+    import wave
+    import numpy as np
+
+    clipped = np.clip(np.asarray(audio, dtype=np.float64), -1.0, 1.0)
+    scaled = np.round(clipped * 8_388_607.0).astype("<i4")
+    packed = np.ascontiguousarray(scaled.reshape(-1).view(np.uint8).reshape(-1, 4)[:, :3]).tobytes()
+    with wave.open(str(wav_file), "wb") as w:
+        w.setnchannels(ch)
+        w.setsampwidth(3)
+        w.setframerate(rate)
+        w.writeframes(packed)
+
+
 def normalize_audio_lufs(
     wav_path: Path,
     target_lufs: float = -14.0,
@@ -1307,7 +1355,6 @@ def normalize_audio_lufs(
     Non-destructive loudness normalisation using mlx_audio.dsp.
     Returns (norm_wav_path, measured_lufs, gain_db, pre_peak_db, post_peak_db, raw_wav_path).
     """
-    import wave
     import numpy as np
     from mlx_audio.dsp import integrated_loudness, normalize_loudness
 
@@ -1315,29 +1362,7 @@ def normalize_audio_lufs(
     if not wav_file.exists():
         raise FileNotFoundError(f"Audio file not found: {wav_file}")
 
-    with wave.open(str(wav_file), "rb") as w:
-        rate = w.getframerate()
-        ch = w.getnchannels()
-        sampwidth = w.getsampwidth()
-        nframes = w.getnframes()
-        frames = w.readframes(nframes)
-
-    if sampwidth == 2:
-        audio = np.frombuffer(frames, dtype=np.int16).astype(np.float64) / 32768.0
-    elif sampwidth == 3:
-        raw = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)
-        int32_arr = (raw[:, 0].astype(np.int32) |
-                     (raw[:, 1].astype(np.int32) << 8) |
-                     (raw[:, 2].astype(np.int32) << 16))
-        int32_arr = np.where(int32_arr & 0x800000, int32_arr | ~0xFFFFFF, int32_arr)
-        audio = int32_arr.astype(np.float64) / 8388608.0
-    elif sampwidth == 4:
-        audio = np.frombuffer(frames, dtype=np.int32).astype(np.float64) / 2147483648.0
-    else:
-        audio = np.frombuffer(frames, dtype=np.float32).astype(np.float64)
-
-    if ch == 2:
-        audio = audio.reshape(-1, 2)
+    audio, rate, ch = _read_wav_float64(wav_file)
 
     # 1. Measure input integrated loudness (ITU-R BS.1770)
     measured_lufs = float(integrated_loudness(audio, rate))
@@ -1384,15 +1409,8 @@ def normalize_audio_lufs(
         emit("log", component="loudness", level="debug",
              message=f"Retained unprocessed audio: {raw_wav_path.name}")
 
-    # 6. Write normalised audio back to wav_file (16-bit PCM for universal compatibility)
-    clipped = np.clip(norm_audio, -1.0, 1.0)
-    out_int16 = (clipped * 32767.0).astype(np.int16)
-
-    with wave.open(str(wav_file), "wb") as w:
-        w.setnchannels(ch)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(out_int16.tobytes())
+    # 6. Write normalised audio back to wav_file as 24-bit PCM so lossless WAV/FLAC keep full headroom
+    _write_pcm24_wav(wav_file, norm_audio, rate, ch)
 
     return wav_file, measured_lufs, gain_db, pre_peak_db, post_peak_db, raw_wav_path
 
@@ -1928,25 +1946,13 @@ def apply_mastering_chain(
     Non-destructive master processing chain.
     Input audio is never overwritten; output is written to output_wav.
     """
-    import wave
     import numpy as np
     src = Path(input_wav).resolve()
     dst = Path(output_wav).resolve()
     if not src.exists():
         raise FileNotFoundError(f"Source file not found: {src}")
 
-    with wave.open(str(src), "rb") as w:
-        rate = w.getframerate()
-        ch = w.getnchannels()
-        sampwidth = w.getsampwidth()
-        frames = w.readframes(w.getnframes())
-
-    if sampwidth == 2:
-        audio = np.frombuffer(frames, dtype=np.int16).astype(np.float64) / 32768.0
-    else:
-        audio = np.frombuffer(frames, dtype=np.float32).astype(np.float64)
-    if ch == 2:
-        audio = audio.reshape(-1, 2)
+    audio, rate, ch = _read_wav_float64(src)
 
     # Studio-grade processing via Spotify's pedalboard (JUCE/C++ effects).
     from pedalboard import (
@@ -1995,15 +2001,9 @@ def apply_mastering_chain(
 
     processed = buf[0] if buf.shape[0] == 1 else buf.T  # back to (samples,) or (samples, 2)
 
-    # Step 5: Write intermediate before loudness
+    # Step 5: Write 24-bit PCM intermediate before loudness
     dst.parent.mkdir(parents=True, exist_ok=True)
-    clipped = np.clip(processed, -1.0, 1.0)
-    out_int16 = (clipped * 32767.0).astype(np.int16)
-    with wave.open(str(dst), "wb") as w:
-        w.setnchannels(ch)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(out_int16.tobytes())
+    _write_pcm24_wav(dst, processed, rate, ch)
 
     # Step 5: Loudness normalisation.
     # `normalize_audio_lufs` returns the *input* measurement as its 2nd value; the audio is
@@ -2108,7 +2108,7 @@ def convert_audio(input_file: str, target_format: str, output_file: str | None =
                 _wav_via_afconvert(src, dst, "flac", "flac")
         elif fmt == "wav":
             if is_src_flac:
-                _wav_via_afconvert(src, dst, "WAVE", "LEI16")
+                _wav_via_afconvert(src, dst, "WAVE", "LEI24")
             else:
                 shutil.copyfile(src, dst)
     except Exception as e:
@@ -2159,11 +2159,19 @@ def job_provenance(con: sqlite3.Connection, job_id) -> dict:
             "genre": params.get("genre"), "subgenre": params.get("subgenre")}
 
 
-def songwriter_genres(song_id, revision) -> tuple[str, str] | None:
-    """(genre, subgenre) of a Songwriter song: ("", "") if it has none or is unknown,
-    None if the API could not be reached."""
+def _extract_imagery_section(text: str) -> str:
+    """Pull 'Application Scenarios & Imagery' out of a labelled MiniMax engine prompt."""
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line.lower().startswith("application scenarios & imagery:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def songwriter_metadata(song_id, revision) -> dict | None:
+    """Creative & visual metadata of a Songwriter song ({} if unknown, None if unreachable)."""
     if not song_id:
-        return ("", "")
+        return {"genre": "", "subgenre": "", "moods": "", "story": "", "imagery": "", "cover_prompt": ""}
     base = os.environ.get("SONGWRITER_API_URL", "http://127.0.0.1:8000").rstrip("/")
     token = os.environ.get("SONGWRITER_API_TOKEN", "musicstudio")
     query = f"?revision={int(revision)}" if revision else ""
@@ -2173,20 +2181,44 @@ def songwriter_genres(song_id, revision) -> tuple[str, str] | None:
         with urllib.request.urlopen(req, timeout=5) as resp:
             song = json.loads(resp.read())
     except urllib.error.HTTPError:
-        return ("", "")
+        return {"genre": "", "subgenre": "", "moods": "", "story": "", "imagery": "", "cover_prompt": ""}
     except (urllib.error.URLError, OSError):
         return None
     except ValueError:
-        return ("", "")
-    creative = song.get("creative") or {}
+        return {"genre": "", "subgenre": "", "moods": "", "story": "", "imagery": "", "cover_prompt": ""}
+    if not isinstance(song, dict):
+        return {"genre": "", "subgenre": "", "moods": "", "story": "", "imagery": "", "cover_prompt": ""}
+    creative = song.get("creative") if isinstance(song.get("creative"), dict) else {}
+    prompts = song.get("engine_prompts") if isinstance(song.get("engine_prompts"), dict) else {}
+    inputs = song.get("model_inputs") if isinstance(song.get("model_inputs"), dict) else {}
 
-    def pick(key: str) -> str:
-        for v in (song.get(key), creative.get(key)):
+    def pick(*candidates) -> str:
+        for v in candidates:
             if isinstance(v, str) and v.strip():
                 return v.strip()
         return ""
 
-    return pick("genre"), pick("subgenre")
+    raw_moods = song.get("moods") if isinstance(song.get("moods"), list) else creative.get("moods")
+    moods = ", ".join(m.strip() for m in (raw_moods or []) if isinstance(m, str) and m.strip())
+    minimax_text = pick(prompts.get("minimax"),
+                        (inputs.get("minimax") or {}).get("caption") if isinstance(inputs.get("minimax"), dict) else "")
+    return {
+        "genre": pick(song.get("genre"), creative.get("genre")),
+        "subgenre": pick(song.get("subgenre"), creative.get("subgenre")),
+        "moods": moods,
+        "story": pick(song.get("story"), song.get("brief"), song.get("summary"), creative.get("summary")),
+        "imagery": _extract_imagery_section(minimax_text),
+        "cover_prompt": pick(song.get("cover_prompt"), song.get("cover_art_prompt"),
+                             prompts.get("cover"), prompts.get("coverart"), prompts.get("cover_art"),
+                             creative.get("cover_prompt")),
+    }
+
+
+def songwriter_genres(song_id, revision) -> tuple[str, str] | None:
+    """(genre, subgenre) of a Songwriter song: ("", "") if it has none or is unknown,
+    None if the API could not be reached."""
+    meta = songwriter_metadata(song_id, revision)
+    return None if meta is None else (meta["genre"], meta["subgenre"])
 
 
 def _read_text(path) -> str:
@@ -2196,19 +2228,16 @@ def _read_text(path) -> str:
         return ""
 
 
-def generate_one(con: sqlite3.Connection, *, lora: dict | None = None,
-                 particle: dict | None = None, **kwargs) -> dict:
+def generate_one(con: sqlite3.Connection, *, lora: dict | None = None, **kwargs) -> dict:
     family = kwargs.get("family") or ((engine_for(kwargs.get("model_id", "")) or ("",))[0])
     found = engine_for(kwargs.get("model_id", "")) or (engine_for(family) if family else None)
-    if (lora is not None or particle is not None) and not (found and _engine_block(found[1]).get("lora_stages")):
+    if lora is not None and not (found and _engine_block(found[1]).get("lora_stages")):
         raise ValueError("The selected model does not support LoRAs")
     with contextlib.ExitStack() as locks:
-        descriptors = {
-            key: locks.enter_context(music_loras.resolve(DEFAULT_HOME, selection, family, particle=key == "particle"))
-            for key, selection in (("lora", lora), ("particle", particle)) if selection is not None
-        }
-        if lora and particle and descriptors["lora"]["id"] == descriptors["particle"]["id"]:
-            raise ValueError("The same adapter cannot be selected as both LoRA and Particle Effect")
+        descriptors = (
+            {"lora": locks.enter_context(music_loras.resolve(DEFAULT_HOME, lora, family))}
+            if lora is not None else {}
+        )
         return _generate_one(con, adapter_descriptors=descriptors, **kwargs)
 
 
@@ -2293,8 +2322,7 @@ def _generate_one(
         abc_path = wav_path.with_suffix(".abc")
         if str(abc_path) in (reply.get("sidecar_files") or []):
             abc_path.unlink(missing_ok=True)
-        label = "LoRA" if mismatch == "lora" else "Particle Effect"
-        raise ValueError(f"Engine did not apply the requested {label}")
+        raise ValueError("Engine did not apply the requested LoRA")
     engine_style = (reply.get("used") or {}).get("style", "")  # style line the engine reports, for replication
     for sidecar in reply.get("sidecar_files") or []:
         if str(sidecar).endswith(".abc") and Path(sidecar).is_file():
@@ -2380,9 +2408,16 @@ def _generate_one(
         req_genre, req_subgenre = prow["genre"] or "", prow["subgenre"] or ""
     else:
         req_genre, req_subgenre = genre or "", subgenre or ""
+    sw_meta = songwriter_metadata(prov.get("songwriter_id"), prov.get("songwriter_revision")) or {} if prov.get("songwriter_id") else {}
+    if not req_genre and sw_meta.get("genre"):
+        req_genre, req_subgenre = sw_meta["genre"], sw_meta.get("subgenre", "")
     target_group = {"target_bpm": target_bpm,
                     "target_key": _tkey_grammar(target_key, target_scale) or target_key,
-                    "genre": req_genre, "subgenre": req_subgenre}
+                    "genre": req_genre, "subgenre": req_subgenre,
+                    "moods": sw_meta.get("moods", ""),
+                    "story": sw_meta.get("story", ""),
+                    "imagery": sw_meta.get("imagery", ""),
+                    "cover_prompt": sw_meta.get("cover_prompt", "")}
     dsp_group = {k: analysis[k] for k in (
         "camelot", "beat_count", "onset_rate_hz", "mood_descriptor",
         "spectral_centroid_hz", "spectral_rolloff_hz", "zero_crossing_rate",
@@ -2421,16 +2456,16 @@ def _generate_one(
                                    seed, duration, steps, guidance, format, output_file,
                                    sidecar_file, size_mb, elapsed_sec, timings,
                                    analysis, analyzed_at, created_at, title, take_number,
-                                   audio_duration, lora, particle)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                   audio_duration, lora)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (job_id, prompt_id, model_id or model_path, caption, lyrics,
          seed, duration, steps, guidance, target_format, final_output,
          str(sidecar_path) if sidecar_path else None, size_mb, elapsed, timings_json,
          analysis_json,
          (os.path.getmtime(final_output) if os.path.exists(final_output) else time.time()),
          time.time(), song_title, take_number, audio_duration,
-         *(json.dumps(adapters_used[key], separators=(",", ":"), sort_keys=True)
-           if key in adapters_used else None for key in ("lora", "particle"))),
+         json.dumps(adapters_used["lora"], separators=(",", ":"), sort_keys=True)
+         if "lora" in adapters_used else None),
     )
     gen_id = cur.lastrowid
     if job_id:
@@ -2991,8 +3026,6 @@ def cmd_generate(args: argparse.Namespace) -> int:
             raise ValueError(f"Invalid LoRA strength: {item}") from error
     if strengths and not args.lora:
         raise ValueError("--lora-strength requires --lora")
-    if args.particle_strength is not None and not args.particle:
-        raise ValueError("--particle-strength requires --particle")
     guidance = args.guidance if args.guidance is not None else args.cfg_scale
 
     caption = args.caption or (args.style or "Indie pop acoustic")
@@ -3012,10 +3045,78 @@ def cmd_generate(args: argparse.Namespace) -> int:
         abc_file=args.abc_file,
         title=args.title,
         lora={"id": args.lora, "strengths": strengths} if args.lora else None,
-        particle={"id": args.particle, "strengths": {"ar": 1.0 if args.particle_strength is None
-                                                    else args.particle_strength}} if args.particle else None,
     )
     return 0
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    """Compose a symbolic ABC score plan (`music.plan`) without rendering audio."""
+    con = connect(args.db)
+    apply_migrations(con, args.db, target_version=CURRENT_SCHEMA_VERSION)
+    seed_models(con)
+
+    wpath, mid, fam = resolve_model(con, args.model or default_model_id())
+    found = engine_for(mid) or (engine_for(fam) if fam else None)
+    manifest = found[1] if found else {}
+    if not fam and found:
+        fam = found[0]
+    controls = engine_controls(manifest)
+
+    strengths = {}
+    for item in args.lora_strength:
+        try:
+            stage, value = item.split("=", 1)
+            if stage in strengths:
+                raise ValueError("Duplicate LoRA stage")
+            strengths[stage] = float(value)
+        except ValueError as error:
+            raise ValueError(f"Invalid LoRA strength: {item}") from error
+
+    lora_sel = {"id": args.lora, "strengths": strengths} if args.lora else None
+    seed = args.seed if args.seed is not None else secrets.randbelow(1_000_000_000)
+    cot = args.cot if args.cot != "off" else "melody"
+    guidance = args.guidance
+    if "guidance" in controls:
+        guidance = chosen_control(manifest, "guidance", guidance)
+        if guidance is not None:
+            guidance = float(guidance)
+
+    variant_options = found[2].get("options") if found else None
+    options: dict[str, Any] = dict(variant_options) if isinstance(variant_options, dict) else {}
+    options["cot"] = cot
+    if guidance is not None and "guidance" in controls:
+        options["guidance"] = guidance
+    if args.time_wish_sec and "time_wish_sec" in controls:
+        options["time_wish_sec"] = float(args.time_wish_sec)
+
+    lyrics_in = args.lyrics or ""
+    instrumental = lyrics_in.strip().lower() in ("", "[instrumental]")
+    caption = args.caption or "Indie pop acoustic"
+
+    with contextlib.ExitStack() as locks:
+        descriptors = (
+            {"lora": locks.enter_context(music_loras.resolve(DEFAULT_HOME, lora_sel, fam))}
+            if lora_sel is not None else {}
+        )
+        reply = run_engine_plan(
+            family=fam, emit=emit, engines_dir=ENGINES_DIR, bundle_dir=ENGINE_BUNDLE_DIR,
+            params={
+                "caption": caption, "lyrics": lyrics_in, "instrumental": instrumental,
+                "seed": int(seed), "preset": "default", "options": options,
+                "model_dir": str(wpath), "models_dir": str(MODELS_DIR),
+                **descriptors,
+            },
+        )
+    emit(
+        "plan_complete",
+        abc=reply["abc"],
+        cot=reply["cot"],
+        seed=int(reply["seed"]),
+        elapsed_sec=reply["elapsed_sec"],
+        truncated=bool(reply.get("truncated")),
+    )
+    return 0
+
 
 def cmd_worker(args: argparse.Namespace) -> int:
     global OUTPUT_DIR
@@ -3098,7 +3199,6 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 abc_file=params.get("abc_file"),
                 extra_options=params.get("options") if isinstance(params.get("options"), dict) else None,
                 lora=params.get("lora"),
-                particle=params.get("particle"),
                 prompt_id=row["prompt_id"],
                 job_id=row["id"],
                 index=done + 1,
@@ -3210,7 +3310,7 @@ def cmd_retag(args: argparse.Namespace) -> int:
     known = catalog_spellings(con)
     rows = con.execute(
         "SELECT id, job_id, model_id, seed, title, take_number, caption, sidecar_file, "
-        "output_file, created_at, lora, particle FROM generations ORDER BY created_at"
+        "output_file, created_at, lora FROM generations ORDER BY created_at"
     ).fetchall()
     updated = failed = missing = no_genre = 0
     songwriter_down = False
@@ -3239,24 +3339,31 @@ def cmd_retag(args: argparse.Namespace) -> int:
             "songwriter_id": prov.get("songwriter_id"),
             "songwriter_revision": prov.get("songwriter_revision"),
         }.items() if v not in (None, "")})
-        for key in ("lora", "particle"):
-            if row[key]:
-                gen[key] = json.loads(row[key])
-            else:
-                gen.pop(key, None)
+        if row["lora"]:
+            gen["lora"] = json.loads(row["lora"])
+        else:
+            gen.pop("lora", None)
+        gen.pop("particle", None)
         meta["gen"] = gen
-        # Requested genre: the job, else Songwriter, else the genre named in the prompt.
+        # Requested genre and visual direction: the job, else Songwriter, else the prompt.
         req = (prov.get("genre") or "", prov.get("subgenre") or "")
-        if not req[0] and prov.get("songwriter_id") and not songwriter_down:
-            found = songwriter_genres(prov.get("songwriter_id"), prov.get("songwriter_revision"))
-            songwriter_down = found is None
-            req = found or req
+        sw_meta: dict = {}
+        if prov.get("songwriter_id") and not songwriter_down:
+            fetched = songwriter_metadata(prov.get("songwriter_id"), prov.get("songwriter_revision"))
+            songwriter_down = fetched is None
+            sw_meta = fetched or {}
+            if not req[0] and sw_meta.get("genre"):
+                req = (sw_meta["genre"], sw_meta.get("subgenre", ""))
         if not req[0]:
             req = genre_from_caption(row["caption"], known)
         meta["genre"] = id3_genres(*req)
-        if req[0]:
-            meta["target"] = {**(meta.get("target") or {}), "genre": req[0], "subgenre": req[1]}
-        else:
+        target_extra = {k: sw_meta[k] for k in ("moods", "story", "imagery", "cover_prompt") if sw_meta.get(k)}
+        if req[0] or target_extra:
+            base_target = {**(meta.get("target") or {}), **target_extra}
+            if req[0]:
+                base_target.update({"genre": req[0], "subgenre": req[1]})
+            meta["target"] = base_target
+        if not req[0]:
             no_genre += 1  # no job, Songwriter or prompt genre
         if tag_audio_file(out, meta):
             updated += 1
@@ -3813,9 +3920,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--abc-file", default=None)
     p_gen.add_argument("--lora")
     p_gen.add_argument("--lora-strength", action="append", default=[], metavar="STAGE=VALUE")
-    p_gen.add_argument("--particle")
-    p_gen.add_argument("--particle-strength", type=float)
     p_gen.set_defaults(func=cmd_generate)
+
+    # plan (symbolic ABC score only, without audio rendering)
+    p_plan = sub.add_parser("plan", help="Compose symbolic ABC score plan without rendering audio")
+    p_plan.add_argument("--model", default=None)
+    p_plan.add_argument("--caption", default="")
+    p_plan.add_argument("--lyrics", default="")
+    p_plan.add_argument("--guidance", type=float, default=None)
+    p_plan.add_argument("--seed", type=int, default=None)
+    p_plan.add_argument("--cot", default="melody", choices=["full", "melody", "off"])
+    p_plan.add_argument("--time-wish-sec", type=float, default=0.0)
+    p_plan.add_argument("--lora")
+    p_plan.add_argument("--lora-strength", action="append", default=[], metavar="STAGE=VALUE")
+    p_plan.set_defaults(func=cmd_plan)
 
     # worker
     p_worker = sub.add_parser("worker")

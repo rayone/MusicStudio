@@ -1,9 +1,9 @@
 {
   "id": "coverartgen",
   "name": "CoverArtGen",
-  "version": "1.1.0",
+  "version": "1.2.2",
   "protocol": 1,
-  "description": "Draws a square cover from a song file's own tags with Z-Image-Turbo (4-bit, on this Mac) and saves it into the file as its front cover.",
+  "description": "Draws varied square album art from a song's tags, lyrics and Songwriter story with Z-Image-Turbo (4-bit, on this Mac) and embeds it as the front cover.",
   "capabilities": ["cover.generate"],
   "run": ["venv/bin/python3", "src/plugin.py", "serve"],
   "setup": ["venv/bin/python3", "src/plugin.py", "setup"],

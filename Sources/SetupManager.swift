@@ -267,7 +267,10 @@ public final class SetupManager: ObservableObject {
             self.state = .failed("Bundled resource requirements.txt not found")
             return
         }
-        let pipRes = run(uvPath, ["pip", "install", "--python", Self.pythonBinURL.path, "-r", reqURL.path])
+        var pipRes = run(uvPath, ["pip", "install", "--offline", "--python", Self.pythonBinURL.path, "-r", reqURL.path])
+        if pipRes.status != 0 {
+            pipRes = run(uvPath, ["pip", "install", "--python", Self.pythonBinURL.path, "-r", reqURL.path])
+        }
         print("[Setup] Pip install result: \(pipRes.output)")
         guard pipRes.status == 0 else {
             self.state = .failed("Installing Python dependencies failed (check your network connection, then retry):\n\(Self.tail(pipRes.output))")

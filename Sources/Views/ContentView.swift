@@ -48,31 +48,88 @@ public struct ContentView: View {
 
     // MARK: - Create Tab
     private var createTabView: some View {
-        HSplitView {
-            // Left Column: Presets Library & Parameters (Fills window height)
-            VStack(alignment: .leading, spacing: 10) {
-                StyleLibraryView(vm: vm)
+        VStack(spacing: 0) {
+            if let jobId = vm.editingQueueJobId {
+                editingQueueBanner(jobId: jobId)
                 Divider().background(Theme.border)
-                ParameterView(vm: vm)
             }
-            .padding(12)
-            .frame(minWidth: 440, idealWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
 
-            // Right Column: Lyrics, ABC Score (YuE2 with CoT planning), Media Player
-            VStack(alignment: .leading, spacing: 10) {
-                LyricsEditorView(vm: vm)
-                if vm.usesAbcScore {
-                    Divider().background(Theme.border)
-                    AbcEditorView(vm: vm)
+            HSplitView {
+                // Left Column: Presets Library & Parameters (Fills window height)
+                VStack(alignment: .leading, spacing: 10) {
+                    StyleLibraryView(vm: vm)
+                    ParameterView(vm: vm)
                 }
+                .padding(12)
+                .frame(minWidth: 440, idealWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
 
-                Divider().background(Theme.border)
-                OutputAndHistoryView(vm: vm)
-                    .frame(maxHeight: .infinity)
+                // Right Column: Lyrics, ABC Score (YuE2 symbolic planning & cover workflow), Media Player
+                VStack(alignment: .leading, spacing: 8) {
+                    LyricsEditorView(vm: vm)
+                    if vm.showsAbcEditor {
+                        AbcEditorView(vm: vm)
+                    }
+
+                    Divider().background(Theme.border)
+                    OutputAndHistoryView(vm: vm)
+                        .frame(maxHeight: .infinity)
+                }
+                .padding(12)
+                .frame(minWidth: 400, idealWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(12)
-            .frame(minWidth: 400, idealWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func editingQueueBanner(jobId: Int) -> some View {
+        let title = vm.editingQueueJob?.title ?? "Queued Song"
+        return HStack(spacing: 8) {
+            Image(systemName: "pencil.circle.fill")
+                .font(.system(size: 12))
+                .foregroundColor(Theme.cyan)
+            Text("Editing Queued #\(jobId)")
+                .font(Theme.smallBold)
+                .foregroundColor(Theme.cyan)
+            Text(title)
+                .font(Theme.small)
+                .foregroundColor(Theme.fg)
+                .lineLimit(1)
+            Text("• Changes save automatically")
+                .font(Theme.small)
+                .foregroundColor(Theme.comment)
+                .lineLimit(1)
+
+            Spacer()
+
+            Button(action: { vm.revertEditingQueueJob() }) {
+                Text("Revert")
+                    .font(Theme.smallMedium)
+                    .foregroundColor(vm.editingQueueJobModified ? Theme.yellow : Theme.comment)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.bgDark)
+                    .cornerRadius(4)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(!vm.editingQueueJobModified)
+            .opacity(vm.editingQueueJobModified ? 1 : 0.45)
+            .help("Restore this queued job to its parameters before you started editing")
+
+            Button(action: { vm.finishEditingQueueJob() }) {
+                Text("Done")
+                    .font(Theme.smallBold)
+                    .foregroundColor(Theme.bgDark)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Theme.cyan)
+                    .cornerRadius(4)
+            }
+            .buttonStyle(.plain)
+            .help("Finish editing this queued job")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Theme.cyan.opacity(0.10))
     }
 
     // MARK: - Studio Tab (FR-002)
@@ -335,7 +392,10 @@ public struct ContentView: View {
             .help("Add current settings to the queue and process them (⌘↩)")
 
             // Queue management lives directly beside + Queue. Tokyo Night blue = navigation/info.
-            Button(action: { vm.showQueuePopover.toggle() }) {
+            Button(action: {
+                if !vm.showQueuePopover { vm.flushEditingQueueJob() }
+                vm.showQueuePopover.toggle()
+            }) {
                 HStack(spacing: 4) {
                     Image(systemName: "list.bullet.rectangle.fill")
                         .font(.system(size: 10))

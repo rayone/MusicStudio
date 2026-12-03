@@ -541,12 +541,6 @@ struct ModelsSettingsSection: View {
             }
             .pickerStyle(.segmented)
 
-            if subTab == 0 {
-                if let use = vm.unavailableParticle {
-                    unavailableAdapter(use.name) { vm.selectParticle(nil) }
-                }
-            }
-
             // System Profile Banner
             HStack(spacing: 12) {
                 Image(systemName: "cpu")
@@ -744,7 +738,7 @@ struct ModelsSettingsSection: View {
                                 .disabled(vm.musicLoRABusy)
                         }
                         if !bundled.isEmpty {
-                            Text("\(bundled.count - missing.count) of \(bundled.count) bundled adapters installed, including Particle Effects.")
+                            Text("\(bundled.count - missing.count) of \(bundled.count) bundled adapters installed.")
                                 .font(Theme.small).foregroundColor(Theme.comment)
                         }
                         if let error = vm.musicLoRAError, !error.isEmpty {
@@ -771,7 +765,7 @@ struct ModelsSettingsSection: View {
     private func installedAdapterRow(_ entry: MusicLoRAEntry) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(entry.pack == "particle" && entry.catalog_id == nil ? "\(entry.name) (legacy distill)" : entry.name)
+                Text(entry.name)
                     .font(Theme.smallBold)
                 Spacer()
                 Button("Remove…") {

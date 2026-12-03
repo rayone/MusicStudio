@@ -4,249 +4,426 @@
 # folder (PLUGIN_DATA/config.toml, for example ~/.MusicStudio/plugins/coverartgen/data/).
 # That copy is used instead of this one.
 #
-# Placeholders in `template`, filled from the audio file's own tags:
-#   [art_style]  one style from `families`, picked as described below
-#   [title]      title (ID3 TIT2); "Untitled" and trailing version numbers removed
-#   [album]      album (TALB); left out when it repeats the title
-#   [genre]      genres (TCON)
-#   [style]      sub-genre (TXXX STYLE or TARGET_SUBGENRE); left out when it repeats a genre
-#   [mood]       mood (TXXX MOOD or DSP_MOOD_DESCRIPTOR)
-#   [comments]   comment (COMM) with tempo, key and production notes removed
-# A line is left out when any placeholder on it has no value in the file. Keep one
-# placeholder per line so the rest of the prompt survives missing tags.
-# Write sentences, not "Label: value" lines: the model letters labelled values onto the image.
+# Placeholders in `templates` (or a single `template`), filled from the file's visual/story
+# tags and, when GEN_SONGWRITER_ID is present, enriched from the configured Songwriter server:
+#   [art_style]    one style from `families`, picked with affinity + exploration
+#   [composition]  one camera / framing approach from `compositions`
+#   [lighting]     one colour and light scheme from `lightings`
+#   [title]        title (ID3 TIT2); "Untitled" and trailing version numbers removed
+#   [album]        album (TALB); left out when it repeats the title
+#   [mood]         pure emotional register (musical words stripped)
+#   [scene]        pure visual scene from COVER_PROMPT, Songwriter story/imagery or lyrics
+#   [comments]     alias populated with [scene] for custom user templates
+#   [lyrics]       concrete visual imagery distilled from lyrics (USLT / ©lyr / LYRICS)
 #
-# How [art_style] is picked:
-#   1. Each family has `match` keywords for genres and styles, `mood` words for the mood
-#      tag (energetic, moderate, mellow, bright, warm, dark) and optional `scene` words for
-#      the comment. Whole words, case-insensitive.
-#   2. A family scores 2 per `match` keyword found in the genre or style, 1 per `mood`
-#      word found in the mood, and 1 per `match` or `scene` word found in the comment
-#      (after tempo, key and production notes are removed, as for [comments]).
-#   3. A family is chosen with a chance proportional to its score, so the best match is
-#      most likely but other matching families also appear. With no match at all, every
-#      family has the same chance.
-#   4. One style in that family is chosen. Both choices come from a hash of the title,
-#      album, genre and seed: the same song and seed always get the same style, and a new
-#      seed usually gets another one.
-#
-# Describe art styles by light, colour, shape and medium. Words such as "sign",
-# "billboard", "street" or "no ..." make the model draw lettering.
+# Music genres, subgenres and audio/instrument tags (`TCON`, `STYLE`, `COMM` taglines) are used
+# ONLY inside Python to weight visual style families—they NEVER enter the prompt text, because
+# words like "synth", "piano", "strings" or "music" make the image model draw instruments.
 
-template = """
-A square illustration in [art_style], filling the whole image edge to edge with no border, canvas, frame or photographed artwork.
-It shows one scene inspired by the idea of [title].
-The album [album] adds context to the scene.
-The scene follows this description: [comments]
-Its colour, light and movement carry the energy of [genre].
-It leans towards [style].
-The overall mood is [mood].
-If the description is abstract, its character becomes shape and texture.
-The subject is a landscape, sky, weather, water, creature or still life of natural objects, with a person only when the description names one.
-Give the artwork one clear focal point that remains recognisable at thumbnail size.
-Fill the frame and leave the artwork free of lettering.
+templates = [
 """
+Square full-bleed artwork in [art_style], filling the entire frame edge to edge with no border, canvas, frame or photographed mockup.
+[composition].
+The visual story captures the spirit of [title].
+The larger world of [album] shapes the setting.
+[scene]
+Rendered with [lighting].
+The emotional undertone feels [mood].
+Build around a commanding focal subject—whether a striking character, mythic creature, vehicle, architectural marvel or elemental landscape—that reads clearly at thumbnail size.
+Fill the frame completely and leave the artwork free of lettering.
+""",
+"""
+[art_style], composed edge to edge as a square image with no border, margin, frame or physical medium showing.
+Framed with [composition] and bathed in [lighting].
+Inspired by the idea of [title].
+Set within the larger world of [album].
+[scene]
+The emotional atmosphere feels [mood].
+Anchor the composition on one unmistakable focal point with strong silhouette clarity at thumbnail size, whether figurative, dramatic, architectural, vehicular or natural.
+Leave every surface free of lettering.
+""",
+"""
+Edge-to-edge square visual art executed in [art_style], with no border, frame, mat or surrounding room.
+[scene]
+The central concept evokes [title].
+The setting belongs to [album].
+Staged using [composition], illuminated by [lighting].
+Infused with a [mood] emotional charge.
+Give the image bold depth, rich material texture and one clear focal subject recognisable even at small thumbnail scale.
+Fill the frame and leave the artwork free of lettering.
+""",
+"""
+A bold square composition in [art_style], extending seamlessly to all four edges with no border, frame or canvas edge.
+[composition], lit by [lighting].
+Drawn from the theme of [title].
+Expanded by the world of [album].
+[scene]
+Held together in a [mood] register.
+Commit to a vivid, memorable central subject—human, creature, machine, surreal emblem or vast environment—with clean value separation at thumbnail size.
+Leave the entire image free of lettering.
+""",
+]
 
-# Longest track-notes text passed to the model, in characters.
-max_comment_chars = 600
+# Longest visual scene / track-notes text passed to the model, in characters.
+max_comment_chars = 650
+
+# Style diversity controls:
+#   exploration_weight > 0 gives every style family a baseline chance even when its keywords
+#   do not match the genre, preventing multi-track albums in one genre from looking identical.
+#   affinity_power (< 1.0) dampens runaway keyword counts so resonant families are favoured
+#   without monopolising selection.
+exploration_weight = 1.5
+affinity_power = 0.75
 
 # Every drawing is checked for lettering with macOS text recognition. A drawing with text
-# is drawn again with the next seed, up to this many times. If every attempt has text,
-# the file is left unchanged and the result says so ("cover_written": false, with the
-# words found in "lettering").
+# is drawn again with a fresh seed, up to this many times.
 lettering_attempts = 4
-# Recognised text below this confidence (0-1) is ignored.
 lettering_min_confidence = 0.5
 
-# Every drawing is also classified with macOS image recognition. A drawing in which a
-# musical instrument (piano, keyboard, guitar, drums, strings, brass) scores above this
-# confidence (0-1) is drawn again with the next seed, like a drawing with text. A small
-# or background instrument scores low and stays; 0.5 redraws covers built around one.
+# Every drawing is also classified with macOS image recognition; covers built around a
+# literal musical instrument above this confidence (0-1) are redrawn with a fresh seed.
 instrument_max_confidence = 0.5
 
-[families.studio]
-match = ["rock", "metal", "hip-hop", "rap", "trap", "edm", "dance", "anime", "j-pop", "k-pop", "dance pop"]
-mood = ["energetic", "bright"]
-scene = ["action", "heroic", "battle", "epic", "adventure"]
+compositions = [
+  "Heroic low-angle worm's-eye framing that makes the central subject tower dramatically against the upper frame",
+  "Steep overhead bird's-eye vantage looking down across interlocking forms, cast shadows and spatial geometry",
+  "Kinetic tilted-horizon diagonal composition surging with forward momentum and deep foreshortening",
+  "Intimate tight close-up isolating an expressive face, poised hands or talismanic object in razor-sharp detail",
+  "Expansive wide-angle vista dwarfing a lone focal figure against colossal architecture or untamed nature",
+  "Bold off-centre rule-of-thirds placement balanced against a sweeping expanse of atmospheric negative space",
+  "Dark foreground threshold silhouette framing a luminous distant world through an arch, cavern or doorway",
+  "Symmetrical ceremonial composition centred with iconic poise, radial balance and monumental stillness",
+  "Extreme near-to-far perspective pulling the eye from tactile foreground detail straight into deep horizon space",
+  "Dynamic mid-action freeze-frame caught at the decisive instant of motion, impact or transformation",
+  "Layered multi-plane staging with crisp foreground shapes, illuminated midground drama and mist-softened distance",
+  "Compressed telephoto framing stacking monumental background forms directly behind an isolated focal subject",
+  "Diagonal split-value composition dividing luminous space and deep shadow cleanly across the square frame",
+  "Dramatic over-the-shoulder perspective following a figure confronting an awe-inspiring horizon or monolith",
+  "Sculptural three-quarter portrait framing with commanding posture, strong rim separation and atmospheric depth",
+  "Panoramic horizon set very low in the frame beneath an immense, expressive sky dominating the composition",
+]
+
+lightings = [
+  { mood = ["dark", "tense", "bleak", "aggressive"], text = "molten forge-gold rim light clashing against deep storm-indigo shadows" },
+  { mood = ["dark", "energetic", "nocturnal"], text = "electric magenta and acid-cyan reflections slicing across wet obsidian darks" },
+  { mood = ["warm", "energetic", "bright"], text = "sun-baked California amber, coral dusk gradients and cool turquoise cast shadows" },
+  { mood = ["dark", "melancholic", "moody"], text = "stark single-source chiaroscuro carving ivory highlights out of velvety pitch black" },
+  { mood = ["bleak", "melancholic", "fragile", "cold"], text = "cold lunar silver, Prussian-blue mist and one piercing ember-crimson focal glow" },
+  { mood = ["mellow", "ethereal", "awe-inspiring"], text = "bioluminescent emerald and seafoam radiance rising out of cavernous umber depths" },
+  { mood = ["warm", "mellow", "nostalgic"], text = "golden-hour honeyed backlight with soft halation and long violet dusk shadows" },
+  { mood = ["dark", "awe-inspiring", "epic"], text = "burnished bronze, oxblood crimson and dramatic theatrical spotlighting" },
+  { mood = ["bright", "energetic"], text = "high-key sun-bleached alabaster light accented with crisp cobalt blue and vermilion" },
+  { mood = ["ethereal", "dream", "bright"], text = "iridescent prism light refracting spectral colour bands across dark matte surfaces" },
+  { mood = ["dark", "nocturnal", "moody"], text = "moody sodium-vapour amber fog meeting cool steel-teal night air" },
+  { mood = ["awe-inspiring", "warm", "magical"], text = "jewel-toned sapphire, amethyst and antique gold glowing like illuminated glass" },
+  { mood = ["mellow", "warm", "intimate"], text = "candlelit warm ochre and burnt sienna glazes melting into soft umber shadow" },
+  { mood = ["energetic", "aggressive", "tense"], text = "searing crimson backlight, gunmetal reflections and sharp white specular highlights" },
+  { mood = ["mellow", "bright", "serene"], text = "diffused pearlescent morning mist with pale celadon, rose quartz and slate tones" },
+  { mood = ["moderate", "retro", "warm"], text = "faded Kodachrome warmth with ochre highlights, dusty teal skies and rich film shadow" },
+]
+
+[families.heroic_fantasy]
+match = ["metal", "heavy metal", "power metal", "hard rock", "rock", "prog", "progressive", "epic", "orchestral", "anthem", "synthwave"]
+mood = ["energetic", "awe-inspiring", "epic", "tense"]
+scene = ["warrior", "hero", "heroic", "beast", "dragon", "sword", "throne", "crown", "titan", "myth", "battle", "conquest", "valkyrie", "barbarian", "champion", "gods"]
 styles = [
-  "Ufotable-inspired cinematic anime with precise cel shading, layered atmospheric light and sharply defined silhouettes",
+  "Boris Vallejo-inspired heroic fantasy oil painting with luminous glazed anatomy, gleaming bronze and chrome reflections, dramatic musculature and storm-lit mythic skies",
+  "Frank Frazetta-inspired sword-and-sorcery oil painting with primal dynamic brushwork, earthy umber-and-ochre shadows, untamed power and smouldering atmospheric skies",
+  "Julie Bell-inspired fantasy oil painting combining liquid-metal chrome sheen, sculpted anatomical realism, velvety wildlife textures and jewel-toned dramatic lighting",
+  "Ken Kelly-inspired classic heavy-fantasy oil painting with towering heroic poise, roaring elemental weather, rich oil glazes and larger-than-life mythic spectacle",
+  "Rowena Morrill-inspired fantasy oil painting with satin-smooth oil blending, theatrical rim lighting, opulent fabrics and enchanted twilight colour",
+  "1970s sword-and-sorcery oil painting with muscular silhouettes atop craggy peaks, molten sunset clouds and rich impasto highlights",
+  "Classical mythic oil painting of titans and chimeras with sculptural chiaroscuro, burnished gold armour and tempestuous thunderheads",
+  "Airbrushed and oil-glazed 1980s fantasy art with gleaming obsidian-and-silver surfaces, lightning-split horizons and heroic proportions",
+  "Dark bronze-age mythic painting with weathered stone colossi, firelit skin tones, swirling dust and epic cinematic scale",
+  "Baroque-scale heroic fantasy painting with dramatic upward movement, billowing cloaks, radiant celestial shafts of light and richly modelled oil pigment",
+]
+
+[families.epic_fantasy]
+match = ["fantasy", "folk", "celtic", "medieval", "symphonic", "metal", "soundtrack", "score", "classical", "neoclassical", "new age", "ballad"]
+mood = ["awe-inspiring", "magical", "mellow", "dark", "warm"]
+scene = ["castle", "citadel", "forest", "wizard", "sorcery", "magic", "ancient", "ruins", "kingdom", "quest", "elf", "dragon", "oracle", "cathedral", "sanctuary", "legend"]
+styles = [
+  "Michael Whelan-inspired high-fantasy oil painting with crystalline atmospheric depth, visionary worldbuilding, luminous horizons and narrative precision",
+  "Alan Lee and John Howe-inspired mythic fantasy painting with weathered ancient stonework, misty mountain valleys, gnarled forests and delicate watercolour-and-oil atmosphere",
+  "Larry Elmore-inspired classic high-fantasy oil painting with crisp seasonal light, detailed medieval craft, noble adventurers and sweeping wilderness",
+  "Brom-inspired dark gothic fantasy oil painting with pale spectral skin, tattered regal attire, brooding sepia-and-crimson glazes and haunting beauty",
+  "Seb McKinnon-inspired folklore fantasy painting with eerie storybook symbolism, painterly mist, muted moss-and-gold tones and hauntingly poised figures",
+  "Arthurian Pre-Raphaelite fantasy oil painting with jewel-bright emerald and ruby glazes, intricate armour filigree and enchanted woodland light",
+  "Illuminated medieval fantasy painting with burnished gold-leaf haloes, ultramarine mineral pigment and richly patterned mythic creatures",
+  "Dark souls-like gothic fantasy concept painting with cyclopean ruined cathedrals, ash-drifting skies and a solitary figure before immense ancient scale",
+  "High-magic arcane fantasy painting with swirling astral nebulae, crystalline spires, levitating sanctuaries and luminous spelllight",
+  "Nordic saga fantasy oil painting with glacier-cut fjords, aurora-lit winter clouds, carved timber halls and weathered stoic grandeur",
+]
+
+[families.gta_pop_crime]
+match = ["hip-hop", "rap", "trap", "drill", "gangsta", "funk", "g-funk", "west coast", "r&b", "pop", "latin", "reggaeton", "miami", "electro", "breakbeat", "phonk"]
+mood = ["energetic", "warm", "confident", "gritty", "tense"]
+scene = ["heist", "getaway", "palm", "sunset", "cruising", "convertible", "boulevard", "penthouse", "hustle", "outlaw", "vice", "chrome", "sunglasses", "syndicate", "conspiracy"]
+styles = [
+  "Grand Theft Auto-inspired bold graphic pop-realism with heavy tapered black ink outlines, cel-stepped warm highlights, saturated sunset gradients and larger-than-life attitude",
+  "Rockstar Vice-era saturated vector-painted art with hot coral-and-magenta dusk light, palm silhouettes, glossy car-hood reflections and razor-sharp contour inking",
+  "Sun-drenched West Coast graphic crime art with golden-hour smog haze, low-slung classic coupe chrome, crisp cel-shaded skin tones and swaggering portraiture",
+  "Patrick Nagel-inspired 1980s graphic pop art with ultra-clean black ink contours, cool porcelain planes, geometric architectural backdrops and saturated primary accents",
+  "Gritty neo-noir heist graphic painting with hard-edged shadow blocks, rain-beaded windshields, sodium-lit overpass silhouettes and tense cinematic cropping",
+  "Bold multi-tone cel-painted urban action art with thick brush-inked outlines, warm amber rim light, dramatic foreshortening and punchy colour separation",
+  "Retro 1970s crime-thriller gouache painting with sun-bleached desert highways, aviators reflecting open sky, muscle-car silhouettes and dry brush grit",
+  "High-saturation tropical noir graphic art with emerald neon reflections, tailored sharp silhouettes, twilight ocean horizons and crisp vector shading",
+  "Stylized action-game key art with confident comic-inked contours, painterly skin highlights, billowing smoke plumes and bold graphic value blocks",
+  "Slick metropolitan pop-noir illustration with angular architectural shadows, gleaming brass and chrome details and dramatic sunset backlighting",
+]
+
+[families.comic_pulp]
+match = ["rock", "punk", "garage", "surf", "metal", "stoner", "psych", "industrial", "hip-hop", "boom bap", "alternative", "noir", "blues"]
+mood = ["energetic", "dark", "gritty", "rebellious"]
+scene = ["detective", "pulp", "cosmic", "vigilante", "monster", "outlaw", "rebel", "shadow", "alley", "duel", "adventure", "mystery"]
+styles = [
+  "Heavy Metal anthology-inspired painted fantasy-scifi comic art with lush airbrushed gouache, European ink draftsmanship and audacious cosmic scale",
+  "Moebius-inspired ligne-claire illustration with gossamer-clean uniform ink lines, crystalline desert horizons, intricate surreal costume detail and luminous pastel colour",
+  "Frank Miller Sin City-inspired stark high-contrast noir ink art in pure razor-sharp black and white punctuated by a single dramatic splash of crimson",
+  "Mike Mignola-inspired gothic comic art with monumental geometric black shadow masses, weathered stone statues, blocky ink chiselling and muted earth-and-flame colour",
+  "Jack Kirby-inspired cosmic comic art with bold dynamic foreshortening, crackling black-spotted energy fields, monumental machinery and vibrant primary colour",
+  "1950s painted pulp adventure gouache with saturated brushwork, dramatic flashlight chiaroscuro, expressive human tension and rich mid-century pigment",
+  "Classic EC horror-and-suspense comic art with intricate feather-inked brushwork, moody swamp greens and violets, and theatrical dramatic lighting",
+  "Franco-Belgian bande dessinée gouache-and-ink illustration with architectural precision, warm hand-laid washes and lively atmospheric storytelling",
+  "1940s hardboiled pulp noir oil painting with Venetian-blind shadow stripes, rain-wet trench silhouettes and moody amber-and-teal contrast",
+  "Underground comix crosshatched ink-and-duotone illustration with raw kinetic linework, surreal exaggeration and visceral handmade energy",
+]
+
+[families.retro_scifi]
+match = ["synthwave", "electronic", "ambient", "space", "kosmische", "krautrock", "prog", "progressive", "techno", "trance", "electro", "idm", "sci-fi", "soundtrack"]
+mood = ["awe-inspiring", "bleak", "mellow", "energetic", "futuristic"]
+scene = ["starship", "space", "orbit", "planet", "moon", "astronaut", "station", "antenna", "machine", "android", "mentat", "calculation", "colony", "monolith", "cosmos", "reactor"]
+styles = [
+  "Chris Foss-inspired 1970s science-fiction acrylic painting with colossal striped spacecraft, sun-baked industrial hull plates and vast atmospheric nebula haze",
+  "Syd Mead-inspired retro-futuristic gouache concept painting with sleek aerodynamic geometry, brushed-aluminium reflections and warm optimistic architectural scale",
+  "John Harris-inspired cosmic science-fiction oil painting with towering orbital megastructures emerging out of luminous atmospheric dust and painterly impressionist scale",
+  "1970s airbrushed chrome science-fiction art with mirror-polished androids, desert horizons beneath twin suns and smooth desert-to-cobalt sky gradients",
+  "Cassette-futurism industrial sci-fi painting with chunky tactile consoles, warm amber indicator glow, weathered ivory panelling and vast observation windows",
+  "Dune-esque planetary science-fiction oil painting with endless wind-carved ochre dunes, monolithic brutalist citadels, Spice-haze skies and robed silhouettes",
+  "Retro Soviet cosmic gouache illustration with heroic cosmonaut scale, geometric parabolic antennas, copper sun-discs and textured matte tempera surfaces",
+  "1980s space-opera oil painting with derelict ringworlds, deep cerulean starfields, atmospheric re-entry fire and crisp technical draftsmanship",
+  "Brutalist science-fiction architectural painting with cyclopean concrete chambers, shafts of volumetric dust light and a tiny solitary observer",
+  "Analogue planetary-probe photography aesthetic with harsh airless crater shadows, golden Mylar reflections, curved planetary limbs and Hasselblad reticle crispness",
+]
+
+[families.dark_surreal]
+match = ["dark ambient", "industrial", "slowcore", "doom", "drone", "post-rock", "post-punk", "gothic", "darkwave", "experimental", "avant-garde", "metal", "black metal"]
+mood = ["bleak", "dark", "haunting", "melancholic", "tense", "awe-inspiring", "fragile"]
+scene = ["cathedral", "void", "bone", "dream", "nightmare", "labyrinth", "sacrifice", "monolith", "ruin", "ghost", "silence", "threshold", "impossible", "oracle", "witness"]
+styles = [
+  "Zdzisław Beksiński-inspired dystopian surrealist oil painting with cavernous monolithic towers, filigree bone-and-stone textures, glowing amber mist and sublime desolation",
+  "H.R. Giger-inspired biomechanical dark airbrush painting with ribbed obsidian arches, mist-shrouded monochrome depth and eerie fossilised grandeur",
+  "Giorgio de Chirico-inspired metaphysical surrealist oil painting with sun-baked empty arcades, impossibly long dusk shadows and uncanny stillness",
+  "Remedios Varo-inspired alchemical surrealist oil painting with fine hair-thin brushwork, mysterious vaulted chambers, clockwork vessels and luminous golden chiaroscuro",
+  "Max Ernst-inspired decalcomania surrealist painting with coral-like mineral textures, petrified forests, eclipsed suns and haunting dream logic",
+  "Dark symbolist oil painting in the tradition of Odilon Redon and Arnold Böcklin with cypress-framed islands, velvety twilight waters and mythic solitude",
+  "Monolithic brutalist surrealism with floating obsidian polyhedra above salt flats, mirror-thin water reflections and bleak silver-grey skies",
+  "Gothic surrealist oil painting with candlelit subterranean staircases, suspended astronomical spheres and aged cracked-varnish patina",
+  "Weird-fiction cosmic horror oil painting with non-Euclidean stone geometry, phosphorescent abyssal mist and overwhelming ancient scale",
+  "Metaphysical desert surrealism with hollow terracotta statues, suspended glass instruments of measurement and a deep twilight horizon",
+]
+
+[families.cyberpunk_synth]
+match = ["synthwave", "synth-pop", "synthpop", "retrowave", "outrun", "darkwave", "cyberpunk", "vaporwave", "electro", "electropop", "futurepop", "ebm", "techno"]
+mood = ["dark", "energetic", "nocturnal", "tense"]
+scene = ["neon", "cyber", "cybernetic", "holographic", "data", "encrypted", "transmitter", "rain", "night", "chrome", "highway", "grid", "synthetic"]
+styles = [
+  "Neo-noir cyberpunk concept painting with rain-slicked asphalt reflections, towering megablock silhouettes, volumetric teal fog and amber spinner light",
+  "1980s airbrushed retro-futuristic chrome artwork with liquid-metal forms, magenta-to-indigo horizon gradients, laser-sharp rim highlights and analogue halation",
+  "Brutalist dystopian digital painting with monolithic concrete megastructures, crimson light slits, drifting industrial steam and oppressive scale",
+  "Holographic tech-noir illustration with translucent cyan data projections illuminating a shadowed figure inside a dark concrete chamber",
+  "Outrun midnight-highway painting with streaking ruby tail-lights, wet tarmac mirrors, jagged mountain silhouettes and an electric violet sky",
+  "Vaporwave surrealist 3D render with classical marble busts, iridescent chrome spheres, pastel sunset clouds and glassy turquoise water",
+  "High-contrast cyber-espionage concept art with cold server-vault blue light, optical fibre glow, sleek carbon-fibre silhouettes and shallow depth of field",
+  "Retro-digital laser-grid artwork with glowing wireframe topography, polished black glass reflections and warm analogue phosphor bloom",
+  "Industrial cyberpunk oil-and-airbrush painting with weathered steel conduits, sodium-orange steam vents and rain-streaked glass",
+  "Biopunk laboratory concept painting with luminous amber containment cylinders, emerald caustics and moody cinematic shadow",
+]
+
+[families.cinema_photo]
+match = ["soundtrack", "score", "cinematic", "indie", "slowcore", "r&b", "soul", "alt-pop", "trip-hop", "downtempo", "ambient", "singer-songwriter", "americana", "country"]
+mood = ["moody", "melancholic", "intimate", "warm", "bleak", "tense"]
+scene = ["room", "window", "highway", "motel", "rain", "fog", "desert", "ocean", "portrait", "night", "dawn", "dusk", "passenger", "corridor"]
+styles = [
+  "35mm anamorphic film still on Kodak Vision3 500T with organic halation around tungsten lamps, rich shadow grain and cinematic colour grading",
+  "Roger Deakins-inspired cinematography still with a stark human or creature silhouette carved against glowing amber fog and deep night shadow",
+  "Wong Kar-wai-inspired step-printed 35mm photograph with lush emerald-and-gold neon smear, humid night air and aching romantic solitude",
+  "Denis Villeneuve-inspired 65mm large-format film still with monumental brutalist geometry, diffused ochre dust light and austere atmospheric scale",
+  "Medium-format Hasselblad portrait and environmental photograph on Portra 400 with creamy shallow depth of field, natural skin or fur texture and quiet poise",
+  "Bleach-bypass 1990s thriller film photograph with crushed silver-black shadows, desaturated metallic midtones and gritty photochemical contrast",
+  "19th-century wet-plate collodion tintype photograph with silver nitrate swirls, deep velvety blacks, luminous eyes and handmade chemical edges",
+  "Polaroid SX-70 instant photograph with dreamy soft-focus edges, rich teal-and-amber dye chemistry and intimate candid framing",
+  "Infrared black-and-white fine-art photograph with glowing snow-white foliage, jet-black dramatic skies and crystalline silver-gelatin contrast",
+  "Twilight roadside Americana photograph on 120 film with glowing mist, wet two-lane asphalt reflections and deep cobalt dusk",
+]
+
+[families.album_iconic]
+match = ["prog", "progressive", "rock", "psychedelic", "jazz", "bebop", "fusion", "art pop", "post-punk", "new wave", "grunge", "shoegaze", "trip-hop", "indie rock"]
+mood = ["moderate", "mellow", "surreal", "cool", "moody"]
+scene = ["prism", "mirror", "statue", "desert", "ocean", "floating", "impossible", "smoke", "shadow", "archive", "ritual", "equilibrium"]
+styles = [
+  "Hipgnosis-inspired conceptual surrealist location photograph staging a single inexplicable visual paradox in a vast real-world landscape under crisp daylight",
+  "Reid Miles-inspired 1960s duotone portrait photography with high-contrast silver halide grain, moody dramatic studio spotlighting and bold cyan-or-amber tinting",
+  "Roger Dean-inspired visionary fantasy painting with floating stone archipelagos, curving organic bridges, translucent waterfalls and luminous turquoise skies",
+  "Dreamy 1990s experimental macro photograph with blurred iridescent light trails, translucent botanicals, scratched film emulsion and lush magenta-teal colour washes",
+  "4AD-inspired fine-art still-life assemblage photograph with weathered natural specimens, aged parchment textures, shallow focus and poetic sepia-and-slate tones",
+  "1990s alternative darkroom photomontage combining solarised silver prints, distressed amber overlays, stark silhouettes and tactile analog grit",
+  "Minimalist modernist conceptual photograph of a single geometric architectural object isolated against pure mist or sea with surgical symmetry",
+  "1970s analogue multi-exposure studio photograph blending prism light refractions, mirrored spheres and deep velvet black space",
+  "ECM-inspired Nordic fine-art landscape photograph with austere monochrome fog, glassy black fjord water and meditative tonal restraint",
+  "Psychedelic 1960s liquid-light projection photograph with organic oil-and-dye marbling, saturated Peacock colours and glowing analogue projection warmth",
+]
+
+[families.fine_painting]
+match = ["classical", "orchestral", "opera", "chamber", "piano", "cello", "violin", "baroque", "romantic", "folk", "ballad", "choral", "neoclassical", "score"]
+mood = ["warm", "dramatic", "melancholic", "awe-inspiring", "serene"]
+scene = ["storm", "sea", "wave", "mountain", "candle", "velvet", "solitude", "twilight", "harbour", "cliff", "cathedral", "garden", "winter"]
+styles = [
+  "Caravaggio-inspired Baroque tenebrist oil painting with one piercing shaft of warm light illuminating dramatic gestures out of abyssal umber darkness",
+  "J.M.W. Turner-inspired Romantic oil painting where tempestuous sea spray, golden sunlight and storm clouds whirl into a luminous atmospheric vortex",
+  "Caspar David Friedrich-inspired Sublime Romantic oil painting with a contemplative figure seen from behind confronting a sea of alpine fog and twilight",
+  "Ivan Aivazovsky-inspired maritime oil painting with translucent backlit emerald waves, churning silver foam and dramatic moonlit clouds",
+  "Edward Hopper-inspired American realist oil painting with quiet nocturnal geometry, slant-cast artificial light and poignant urban or coastal solitude",
+  "John Singer Sargent-inspired bravura oil painting with effortless sweeping brushstrokes, luminous satin highlights and commanding presence",
+  "Heavy palette-knife impasto oil painting with thick sculpted ridges of pure pigment catching raking light across bold colour masses",
+  "Dutch Golden Age still-life and interior oil painting with gleaming brass, peeled citrus sheen, velvet shadow and exquisite north-window light",
+  "French Impressionist plein-air oil painting with broken dabs of complementary colour, shimmering water reflections and sun-dappled air",
+  "Symbolist nocturnal oil painting in Prussian blue and antique gold with misty cypresses, mirror-still water and dreamlike hush",
+]
+
+[families.modern_movements]
+match = ["jazz", "swing", "art pop", "avant-garde", "experimental", "minimal", "house", "disco", "funk", "electro", "indie pop", "krautrock"]
+mood = ["bright", "moderate", "energetic", "warm"]
+scene = ["geometric", "abstract", "dance", "rhythm", "symmetry", "spiral", "metropolis", "elegant", "modern", "kaleidoscope"]
+styles = [
+  "Alphonse Mucha-inspired Art Nouveau painting with flowing whiplash botanical contours, ornate circular halo geometry and muted jewel-and-gold tones",
+  "Tamara de Lempicka-inspired Art Deco oil painting with sleek sculptural forms, polished metallic tubular shading, angular luxury and emerald-and-silver contrast",
+  "Bauhaus modernist painting with balanced circles, triangles and beams in disciplined primary red, cobalt, ochre and warm ivory",
+  "Russian Constructivist graphic painting with dynamic diagonal thrust, bold vermilion-and-black geometry and dramatic architectural scale",
+  "German Expressionist painting with jagged angular brushwork, emotionally charged Acid greens and crimsons, and distorted dramatic shadows",
+  "Analytic and Synthetic Cubist painting fracturing the subject into interlocking faceted planes of ochre, slate, terracotta and ivory",
+  "Fauvist oil painting with fearless non-naturalistic vermilion, ultramarine and chartreuse brushwork bursting with raw colour energy",
+  "Italian Futurist painting capturing velocity and kinetic motion through overlapping dynamic arcs, fragmented planes and radiant light",
+  "Wassily Kandinsky-inspired lyrical abstraction built from floating geometric forms, sweeping black arcs and resonant contrasting colours",
+  "Mid-century modern hard-edge colour-field painting with crisp interlocking organic cutouts and vibrant matte pigment harmony",
+]
+
+[families.painted_media]
+match = ["acoustic", "folk", "singer-songwriter", "indie", "country", "americana", "bluegrass", "lullaby", "ballad", "soul", "bossa nova"]
+mood = ["warm", "mellow", "intimate", "tender", "gentle"]
+scene = ["meadow", "river", "autumn", "cabin", "hearth", "rain", "bird", "wildflower", "memory", "letter", "journey", "home"]
+styles = [
+  "Transparent wet-on-wet watercolour painting on rough cold-press cotton paper with granulating pigment blooms, crisp dry-brush accents and breathing paper whites",
+  "Opaque designer gouache illustration with velvety matte flat layers, decisive brush-cut edges and warm mid-century colour harmony",
+  "Traditional egg tempera panel painting with fine crosshatched mineral strokes, luminous satin depth and delicate jewel-like clarity",
+  "Soft chalk pastel painting on toned charcoal paper with velvety blended colour transitions, broken energetic strokes and glowing highlights",
+  "Encaustic molten beeswax painting with translucent layered depth, carved surface grooves and warm amber luminosity",
+  "Expressive oil-stick and charcoal mixed-media painting on raw linen with raw gestural marks and rich tactile pigment",
+  "Botanical and natural-history gouache plate aesthetic with exquisite observational detail, subtle wash shading and warm vellum atmosphere",
+  "Loose plein-air casein painting with creamy opaque brushwork, sun-warmed earth pigments and immediate atmospheric freshness",
+  "Layered tissue-and-acrylic collage painting with translucent overlapping colour glazes, torn handmade edges and warm storybook charm",
+  "Diluted walnut-ink and watercolour wash drawing with expressive reed-pen linework, bleeding sepia shadows and delicate spot colour",
+]
+
+[families.print_craft]
+match = ["punk", "post-punk", "indie", "lo-fi", "garage", "grunge", "folk punk", "alternative", "techno", "dub", "reggae", "ska"]
+mood = ["gritty", "moderate", "dark", "mellow"]
+scene = ["underground", "carved", "stamped", "raw", "rustic", "shadow", "forest", "sea", "crow", "tower", "rebellion"]
+styles = [
+  "Hand-carved relief woodcut print with bold gouge marks, visible pine woodgrain texture, dense oil-based black ink and dramatic white cutouts",
+  "Two-block linocut print in burnt orange and deep indigo with bold simplified silhouettes and lively hand-cut chatter marks",
+  "Three-colour risograph print in fluorescent coral, teal and soy black with coarse halftone grain, translucent overprint mixes and slight misregistration",
+  "Flat-ink silkscreen serigraph with razor-clean stencil silhouettes, rich opaque pigment layers and bold graphic economy",
+  "17th-century copperplate intaglio etching with intricate crosshatched shadows, fine bitten needle lines and warm wiped plate tone",
+  "Velvety mezzotint engraving where luminous forms emerge smoothly out of deep rocker-roughened black ink",
+  "Prussian-blue cyanotype sun print on deckle-edged cotton paper with rich cobalt depths and glowing exposed-paper highlights",
+  "Fine scratchboard illustration carved with surgical white steel-nib incisions out of solid India-ink black",
+  "Lithographic stone print drawn in greasy tusche and crayon with rich grainy midtones and soft organic edges",
+  "Dramatic vine-charcoal and white-chalk drawing on rough grey laid paper with smudged atmospheric values and decisive dark accents",
+]
+
+[families.street_urban]
+match = ["hip-hop", "rap", "boom bap", "trap", "drill", "grime", "drum and bass", "dnb", "jungle", "breakbeat", "punk", "hardcore", "reggaeton", "afrobeats", "funk"]
+mood = ["energetic", "gritty", "confident", "bright"]
+scene = ["concrete", "city", "underground", "crowd", "rhythm", "crown", "lion", "hood", "lowrider", "bridge", "skyline"]
+styles = [
+  "Multi-layer stencil and spray-paint mural art on weathered concrete with crisp cut-stencil silhouettes, overspray mist and vibrant electric accents",
+  "Custom Chicano lowrider hood airbrush painting with candy-apple metallic flake sheen, intricate chrome scrollwork and velvet twilight portraiture",
+  "Vibrant Afrofuturist mural painting with regal geometric patterns, radiant gold-and-turquoise palettes, cosmic motifs and commanding figurative presence",
+  "Torn wheatpaste DIY collage combining high-contrast halftone cutouts, raw jagged paper edges, fluorescent paint slashes and tactile paper grit",
+  "Mexican muralist-inspired heroic fresco painting with monumental sculpted figures, earthy mineral reds and ochres, and sweeping dramatic movement",
+  "Bold skate-graphic illustration with saturated neon-and-black ink outlines, surreal creature imagery and kinetic fisheye energy",
+  "Neo-expressionist urban canvas in the spirit of 1980s downtown painting with raw oil-stick crowns of light, layered colour fields and visceral energy",
+  "Distressed photocopy and duotone zine collage with blown-out xerox contrast, coarse halftone dots and stark duotone magenta-and-black layers",
+  "Contemporary geometric architectural mural wrapping monumental concrete planes in interlocking vibrant prisms and bold figurative silhouettes",
+  "Airbrushed 1990s velvet-and-chrome illustration with gleaming metallic highlights, soft airbrush clouds and dramatic low-angle portraiture",
+]
+
+[families.tactile_3d]
+match = ["experimental", "idm", "electronica", "glitch", "hyperpop", "art pop", "soundtrack", "children", "chillout", "ambient", "orchestral", "chamber"]
+mood = ["magical", "bright", "awe-inspiring", "mellow", "playful"]
+scene = ["miniature", "glass", "crystal", "clockwork", "statue", "doll", "temple", "mosaic", "window", "relic", "shrine", "mirror"]
+styles = [
+  "Handcrafted stop-motion miniature diorama photographed with a macro lens, shallow depth of field, painted balsa-and-moss textures and tiny theatrical tungsten lights",
+  "Sculpted polymer-clay diorama with visible fingerprint craft, warm studio rim lighting, tactile matte surfaces and charming dimensional depth",
+  "Gothic leaded stained-glass illumination with jewel-bright ruby, cobalt and emerald glass segments held in dark lead cames with sunlight blazing through",
+  "Carved black-obsidian and gold-inlay bas-relief sculpture with raking side light catching chiselled planes and ancient ceremonial poise",
+  "Gilded Byzantine tessera mosaic built from thousands of hand-set glass and gold-leaf tiles catching warm flickering light",
+  "Multi-layered cut-paper shadowbox theatre with backlit translucent vellum planes, intricate laser-sharp silhouettes and warm depth cues",
+  "Contemporary surreal 3D sculpture render of refractive crystal glass, liquid mercury chrome and velvet matte stone floating in studio chiaroscuro",
+  "Kintsugi-inspired ceramic sculpture aesthetic with cracked dark stoneware repaired in glowing seams of pure dusted gold",
+  "Intricately carved ivory-and-boxwood netsuke miniature sculpture photographed at macro scale against deep velvet shadow",
+  "Clockwork brass-and-lapis automaton diorama with bevelled gears, blown-glass lenses and warm Edison-filament glow",
+]
+
+[families.digital_retro]
+match = ["chiptune", "8-bit", "16-bit", "video game", "electronic", "synthwave", "electro", "glitch", "hyperpop", "breakcore", "drum and bass", "trance"]
+mood = ["energetic", "bright", "nostalgic"]
+scene = ["arcade", "pixel", "digital", "polygon", "simulation", "matrix", "terminal", "level", "boss", "portal", "cyber"]
+styles = [
+  "16-bit golden-age arcade pixel art with hand-placed pixel clusters, rich dithered sky gradients and crisp readable sprite silhouettes",
+  "PC-98-era sixteen-colour pixel illustration with intricate ordered dithering, delicate 1-pixel linework and moody midnight-and-neon palettes",
+  "PlayStation-1 retro 3D low-poly render with crisp faceted geometry, chunky Gouraud vertex lighting and nostalgic 1990s console atmosphere",
+  "Isometric pixel-art diorama with surgical 2-to-1 pixel projection, miniature architectural detail and glowing window-and-lamp highlights",
+  "One-bit pure black-and-white Macintosh-era pixel art using Atkinson dithering patterns to sculpt dramatic light and form",
+  "Analogue CRT monitor display art with glowing RGB phosphor triads, subtle curved glass bloom and horizontal scanlines",
+  "Demoscene retro-computer vector art with glowing translucent wireframe terrain, metallic copper-bar horizons and crisp geometric forms",
+  "Smooth geometric vector Pop illustration built from razor-clean Bézier curves, vibrant flat colour planes and crisp drop-shadow depth",
+  "Glitch-displaced digital artwork with horizontal pixel-sorted colour ribbons streaming off an otherwise sharp, commanding central subject",
+  "1990s Silicon Graphics raytraced 3D aesthetic with chrome spheres, procedural marble checkerboards and surreal early-CGI atmosphere",
+]
+
+[families.eastern_traditions]
+match = ["world", "traditional", "zen", "meditative", "ambient", "enka", "folk", "silk road", "oriental", "new age", "flute", "koto", "guzheng"]
+mood = ["mellow", "serene", "awe-inspiring", "warm"]
+scene = ["mountain", "bamboo", "mist", "crane", "wave", "blossom", "temple", "moon", "lantern", "river", "silk", "palace", "tea"]
+styles = [
+  "Edo-period ukiyo-e polychrome woodblock print in the tradition of Hokusai and Hiroshige with carved keyblock contours, bokashi sky gradation and mineral indigo",
+  "Hasui Kawase-inspired shin-hanga woodblock print with poetic nocturnal rain or snow, glowing paper windows and rich layered woodblock atmosphere",
+  "Song-dynasty monumental shan-shui landscape ink painting on silk with towering mist-wrapped peaks, tiny scholar pavilions and expressive sumi brush strokes",
+  "Rinpa school decorative screen painting on burnished gold-leaf ground with flowing malachite-green and azurite-blue mineral pigments",
+  "Nihonga mineral-pigment painting on washi paper with crushed oyster-shell whites, soft crystalline matte colour and quiet poised contours",
+  "16th-century Persian miniature court painting in crushed lapis lazuli, vermilion and burnished gold with jewel-like garden and architectural detail",
+  "Dunhuang cave-mural painting with aged mineral turquoise, terracotta vermilion, flowing celestial ribbons and weathered fresco texture",
+  "Kirie Japanese paper-cut artwork cut from a single sheet of black washi over luminous backlit colour gradients",
+  "Mughal miniature painting on burnished paper with exquisite wildlife and floral border sensibility, jewel pigments and serene profile poise",
+  "Spontaneous Zen sumi-e ink painting with bold flying-white brush sweeps, smoky wet ink gradations and vast contemplative empty space",
+]
+
+[families.anime_manga]
+match = ["anime", "j-pop", "j-rock", "vocaloid", "city pop", "k-pop", "future bass", "otaku", "shibuya"]
+mood = ["energetic", "bright", "melancholic"]
+scene = ["anime", "shrine", "mecha", "samurai", "katana", "sakura", "rooftop"]
+styles = [
+  "Ufotable-inspired cinematic anime with precise cel shading, layered atmospheric light effects and sharply defined silhouettes",
   "Studio Ghibli-inspired hand-painted anime with soft gouache colour, organic contours and richly observed background detail",
-  "Kyoto Animation-inspired anime with delicate linework, nuanced reflected light and carefully painted surfaces",
-  "Studio Trigger-inspired graphic anime with angular silhouettes, hard shadow shapes and bold changes of scale",
-  "Science SARU-inspired experimental anime with elastic contours, simplified forms and expressive flat colour",
-  "Studio 4°C-inspired mixed-media anime with unconventional framing, textured paint and freely distorted perspective",
-  "Anime in the tradition of Akira with meticulous hand-inked detail, restrained cel colour and dense spatial depth",
-  "Cowboy Bebop-inspired anime with dry ink contours, muted cel paint and film-noir framing",
-  "Samurai Champloo-inspired anime with brush-calligraphic movement, offbeat cropping and rhythmic graphic shapes",
-  "Redline-inspired anime with heavy black contours, extreme foreshortening and sweeping ribbons of highlight",
-]
-
-[families.decades]
-match = ["retro", "city pop", "synthwave", "disco", "funk", "soul", "r&b", "jazz", "oldies", "80s", "90s"]
-mood = ["warm", "moderate"]
-scene = ["nostalgic", "vintage", "retro", "classic", "groovy"]
-styles = [
-  "1950s theatrical anime with rounded painted forms, soft contour lines and carefully staged layers",
-  "1960s limited-animation anime with economical outlines, broad colour fields and striking silhouette poses",
-  "1970s television cel anime with warm analogue colour, visible ink contours and simple two-tone shadows",
-  "1970s theatrical anime with richly painted backgrounds, shallow multiplane layers and gently faded cel pigments",
-  "1980s high-budget OVA anime with intricate mechanical draftsmanship, hard-edged reflections and deep painted shadows",
-  "1980s pastel commercial anime with airy brushwork, clean cel contours and translucent airbrush gradients",
-  "1990s television cel anime with tapered ink lines, jewel-tone shadows and subtle photographed-cel grain",
-  "1990s theatrical anime with painstaking background painting, realistic perspective and fine 35 mm film texture",
-  "Early-2000s digital anime with fine uniform outlines, polished colour gradients and pinpoint highlights",
-  "Contemporary limited-palette anime with crisp silhouettes, selective detail and carefully separated tonal values",
-]
-
-[families.ink]
-match = ["hip-hop", "rap", "rock", "punk", "metal", "grunge", "industrial", "noir", "aggressive", "drill"]
-mood = ["dark", "energetic"]
-scene = ["gritty", "raw", "urban", "defiant", "rebellious"]
-styles = [
-  "Black-and-white manga in India ink with decisive brush blacks, white cutouts and expressive line-weight changes",
-  "Fine dip-pen manga with tapered G-pen strokes, intricate crosshatching and small untouched highlights",
-  "Screentone manga with layered dot patterns, clean white silhouettes and strong tonal separation",
-  "Woodcut-inspired manga with carved white marks, irregular black masses and coarse directional grain",
-  "Scratchboard anime illustration with fine white incisions drawn out of deep black",
-  "Graphite manga with soft construction lines, silvery midtones and sharply resolved focal detail",
-  "Charcoal anime drawing with broad smudged values, rubbed highlights and a few crisp ink accents",
-  "Ballpoint manga with overlapping blue-ink hatching, varied pressure and visible hand-drawn texture",
-  "Brush-marker manga with feathered ink edges, broad marker fills and slivers of bare paper",
-  "Sparse contour-line anime with long unbroken strokes, open paper and a single spot colour",
-]
-
-[families.painted]
-match = ["folk", "acoustic", "indie", "singer-songwriter", "ballad", "piano", "classical", "country", "soul"]
-mood = ["warm", "mellow"]
-scene = ["gentle", "tender", "intimate", "heartfelt", "pastoral"]
-styles = [
-  "Watercolour anime with wet-on-wet blooms, visible paper grain and fine dry-brush contours",
-  "Opaque gouache anime with matte pigment, deliberate brush edges and interlocking painted shapes",
-  "Oil-painted anime with visible bristle marks, layered glazes and softly blended transitions",
-  "Tempera anime illustration with fine short strokes, luminous matte surfaces and carefully built tonal layers",
-  "Coloured-pencil anime with overlapping pigment strokes, soft paper tooth and selectively sharpened edges",
-  "Pastel anime illustration with powdery colour transitions, broken contours and textured shadow masses",
-  "Wax-crayon anime with thick pigment marks, rough paper showing through and simplified forms",
-  "Alcohol-marker anime with transparent overlapping colour bands, clean ink contours and paper-white highlights",
-  "Ink-wash anime with diluted black gradients, bleeding edges and an economical use of colour",
-  "Acrylic anime illustration with flat opaque layers, palette-knife edges and bold blocks of light",
-]
-
-[families.japanese]
-match = ["meditative", "zen", "ambient", "traditional", "world", "enka", "folk", "new age"]
-mood = ["mellow"]
-scene = ["meditative", "serene", "peaceful", "spiritual", "tranquil"]
-styles = [
-  "Ukiyo-e-inspired anime with carved contour lines, flattened depth and softly graded woodblock colour",
-  "Shin-hanga-inspired anime with precise woodblock registration, layered colour and delicate tonal gradation",
-  "Sumi-e-inspired anime with gestural black brushwork, diluted ink washes and generous unpainted space",
-  "Rinpa-inspired anime with flowing decorative contours, mineral-pigment colour and restrained gold-leaf accents",
-  "Nihonga-inspired anime with fine mineral texture, delicate outlines and softly layered matte pigments",
-  "Chiyogami-inspired anime with contrasting printed-paper patterns shaped into clean silhouettes",
-  "Kirie paper-cut anime with connected cutout silhouettes, intricate apertures and crisp negative space",
-  "Chigiri-e torn-paper anime with feathered washi edges, overlapping fibres and soft handmade contours",
-  "Etegami-inspired anime with spontaneous brush outlines, uneven watercolour washes and expressive blank space",
-  "Byobu screen-painting-inspired anime with asymmetrical balance, broad metallic grounds and shapes spanning subtle panel folds",
-]
-
-[families.print]
-match = ["indie", "lo-fi", "punk", "alternative", "garage", "house", "techno", "post-punk", "shoegaze", "electropop"]
-mood = ["moderate"]
-scene = ["underground", "diy", "lo-fi", "scrappy", "garage"]
-styles = [
-  "Two-colour risograph anime with coarse halftones, translucent overprinting and slight ink misregistration",
-  "Three-ink screenprint anime with opaque flat colour, strong silhouettes and visible stencil edges",
-  "Linocut anime with broad carved marks, irregular ink coverage and bold complementary colour",
-  "Lithographic anime poster illustration with greasy pencil textures, softened edges and layered stone-print tones",
-  "Letterpress-inspired anime with impressed paper texture, sparse ink coverage and sharply bounded shapes",
-  "Cyanotype anime illustration with rich Prussian blue, exposed-paper whites and soft photographic edges",
-  "Etching-inspired anime with fine bitten lines, closely hatched shadows and pale plate-tone texture",
-  "Mezzotint anime with velvety blacks, grain-built midtones and highlights burnished into view",
-  "Stippled anime illustration with tonal depth built from hand-placed dots and broad areas of clear paper",
-  "Newsprint manga with coarse rosette halftones, absorbent paper and a limited four-colour press palette",
-]
-
-[families.animation]
-match = ["soundtrack", "score", "cinematic", "orchestral", "dream", "experimental", "children", "fantasy", "musical"]
-mood = ["bright"]
-scene = ["whimsical", "fairytale", "magical", "playful", "storybook"]
-styles = [
-  "Paper-theatre anime with layered cut-paper planes, shallow cast shadows and tactile painted surfaces",
-  "Multiplane cel anime with separated foreground and background plates, painted depth and crisp focal silhouettes",
-  "RotScope-inspired anime with naturalistic proportions, traced contour variation and softly posterised movement",
-  "Animation keyframe art with confident graphite arcs, selective construction marks and a few coloured shadow guides",
-  "Anime colour-script painting with broad value masses, abbreviated detail and one decisive lighting idea",
-  "Anime background-board painting with broad gouache underpainting and fine detail concentrated at the focal point",
-  "Paint-on-glass anime with luminous translucent smears, soft drifting edges and visible pigment trails",
-  "Sand-animation-inspired anime with granular silhouettes, finger-drawn contours and light shining through thin areas",
-  "Silhouette-film anime with articulated cutout shapes, backlit colour planes and intricate profile edges",
-  "Stop-motion-inspired anime diorama with hand-painted miniature surfaces, shallow focus and tactile scale cues",
-]
-
-[families.movements]
-match = ["jazz", "classical", "experimental", "avant-garde", "darkwave", "art pop", "progressive", "minimal", "baroque", "swing"]
-mood = ["moderate"]
-scene = ["abstract", "surreal", "avant-garde", "geometric", "elegant"]
-styles = [
-  "Art Nouveau anime with flowing whiplash contours, graceful asymmetry and interwoven decorative shapes",
-  "Art Deco anime with stepped geometry, streamlined silhouettes and selective metallic highlights",
-  "Bauhaus-inspired anime with geometric reduction, measured spacing and a disciplined primary-colour palette",
-  "Constructivist anime with steep diagonals, dramatic scale contrasts and hard-edged overlapping colour planes",
-  "Cubist anime illustration with overlapping viewpoints, faceted planes and a clearly readable central silhouette",
-  "Expressionist anime with angular distortion, rough brush edges and colour driven by the track's mood",
-  "Impressionist anime with broken brush colour, shifting light and edges that dissolve into the surroundings",
-  "Pointillist anime with contrasting dots of pigment that merge into coherent forms at thumbnail size",
-  "Fauvist anime with expressive non-naturalistic colour, simplified modelling and broad visible brushwork",
-  "Minimalist anime with a single dominant silhouette, expansive negative space and two carefully balanced colours",
-]
-
-[families.digital]
-match = ["electronic", "chiptune", "edm", "techno", "synthwave", "trance", "house", "glitch", "industrial", "dubstep", "electro", "vaporwave"]
-mood = ["energetic"]
-scene = ["glitch", "pixel", "digital", "video game", "arcade"]
-styles = [
-  "16-bit pixel-art anime with hand-placed clusters, stepped highlights and a tightly controlled sprite palette",
-  "PC-98-inspired anime with fine pixel contours, ordered dithering and a carefully composed sixteen-colour palette",
-  "One-bit pixel manga with pure black and white, patterned dithering and immediately readable silhouettes",
-  "Isometric anime illustration with parallel projection, crisp spatial layering and precise miniature detail",
-  "Low-poly cel-shaded anime with faceted geometry, flat polygon shadows and selective contour lines",
-  "Vector anime illustration with smooth Bézier curves, perfectly flat fills and clean overlapping shapes",
-  "Wireframe-overlay anime with selectively exposed construction geometry over solid cel-shaded forms",
-  "Glitch-print anime with narrow bands of displaced colour and a sharply readable undistorted focal point",
-  "CRT-display anime with phosphor bloom, fine scanlines and colour edges softened by an analogue screen",
-  "Thermal-print anime with grainy monochrome gradients, stippled shadows and uneven heat-transfer texture",
-]
-
-[families.light]
-match = ["trance", "dream", "darkwave", "noir", "r&b", "ambient", "cinematic", "moody", "ethereal", "dark pop"]
-mood = ["dark", "bright"]
-scene = ["ethereal", "atmospheric", "haunting", "melancholic", "luminous", "moody"]
-styles = [
-  "Anamorphic cinematic anime with compressed depth, selective horizontal light streaks and strong foreground framing",
-  "Telephoto anime illustration with compressed spatial layers, overlapping forms and a tightly isolated focal point",
-  "Wide-angle anime illustration with exaggerated near-to-far scale, curved perspective and a strong visual anchor",
-  "Shallow-focus anime with one crisply inked focal plane and soft painterly shapes dissolving behind it",
-  "Backlit cel anime with thin rim highlights, simplified interior shadows and translucent edge colour",
-  "Chiaroscuro anime with a single directional light, broad shadow masses and carefully rationed highlights",
-  "High-key anime illustration with luminous pale values, delicate coloured contours and soft low-contrast shadows",
-  "Tonal anime illustration in one hue with depth built through value, edge sharpness and faint atmospheric layers",
-  "Duotone photographic anime with fine film grain, two interlocking ink colours and luminous paper highlights",
-  "Double-exposure anime illustration with one strong outer silhouette containing a second image drawn from the track's metadata",
-]
-
-[families.cyberpunk]
-match = ["synthwave", "synth-pop", "synthpop", "retrowave", "outrun", "darkwave", "cyberpunk", "vaporwave", "electro", "electropop", "futurepop", "industrial"]
-mood = ["dark", "energetic"]
-scene = ["neon", "futuristic", "cyber", "dystopian", "retro-futuristic", "chrome", "holographic", "night", "late-night", "nocturnal", "80s"]
-styles = [
-  "Cyberpunk anime with neon rim light, rain-soaked reflections, holographic glow and towering silhouettes",
-  "Synthwave anime with a chrome horizon grid, a magenta-to-cyan sunset gradient and glowing outlines",
-  "Neon-noir anime with wet reflective surfaces, deep violet shadows and electric cyan highlights",
-  "Retrowave anime with a glowing striped sun, palm silhouettes and a purple haze over a mirrored sea",
-  "Ghost in the Shell-inspired cyberpunk anime with cool teal light, translucent holographic layers and precise cybernetic detail",
-  "Bubblegum Crisis-inspired 1980s cyberpunk OVA anime with chrome armour, hot-pink rim light and airbrushed glow",
-  "Holographic cyberpunk anime with iridescent prism light, translucent overlapping planes and soft chromatic aberration",
-  "Vaporwave anime with pastel pink and teal gradients, chrome and marble forms and a soft analogue bloom",
-  "Night-drive outrun anime with long streaks of tail-light colour, a glowing horizon and a deep indigo sky",
-  "Tech-noir anime with smoky amber and blue light, drifting rain and monumental silhouettes",
+  "Kyoto Animation-inspired anime with delicate linework, nuanced reflected light and carefully painted atmospheric surfaces",
+  "Studio Trigger-inspired graphic anime with angular silhouettes, hard geometric shadow shapes and bold shifts of scale",
+  "Anime in the tradition of Akira with meticulous hand-inked architectural density, restrained cel colour and deep spatial perspective",
+  "Cowboy Bebop-inspired anime with dry ink contours, muted smoky cel paint and moody film-noir framing",
+  "Redline-inspired kinetic anime with heavy black shadow masses, extreme foreshortening and sweeping ribbons of highlight",
+  "1980s high-budget OVA cel anime with intricate mechanical draftsmanship, crisp airbrushed reflections and deep painted shadows",
+  "1990s 35mm theatrical cel anime with painterly background boards, jewel-tone cel shadows and subtle film grain",
+  "Stark black-and-white India-ink manga illustration with G-pen line-weight drama, layered screentone dots and crisp white silhouettes",
 ]

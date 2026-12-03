@@ -1,10 +1,10 @@
 {
   "id": "yue2",
   "name": "YuE2",
-  "version": "1.4.0",
+  "version": "1.7.0",
   "protocol": 1,
   "description": "YuE2-3B song generation on this Mac: plans the song, writes it as tokens, then renders the audio.",
-  "capabilities": ["music.generate"],
+  "capabilities": ["music.generate", "music.plan"],
   "run": ["venv/bin/python3", "src/plugin.py", "serve"],
   "python": "3.14.7",
   "platform": {"os": "macos", "arch": "arm64", "min_os": "14.0"},
@@ -51,9 +51,12 @@
       "quality": {"steps": 64, "cot": "full", "guidance": 1.0}
     },
     "controls": [
+      {"name": "time_wish_sec", "label": "Time wish", "type": "number", "min": 0, "max": 360, "step": 1},
       {"name": "steps", "label": "Steps", "type": "number", "min": 8, "max": 64, "step": 2, "default": 32},
       {"name": "guidance", "label": "CFG scale", "type": "number", "min": 1.0, "max": 3.0, "step": 0.05, "default": 1.0},
       {"name": "cot", "label": "Planning", "type": "choice", "values": ["full", "melody", "off"], "default": "full"},
+      {"name": "ode_method", "label": "ODE solver", "type": "choice", "values": ["midpoint", "euler"], "default": "midpoint"},
+      {"name": "preview_limit", "label": "Length cap", "type": "choice", "values": ["full", "60s", "120s", "180s"], "default": "full"},
       {"name": "precision", "label": "Precision", "type": "choice", "values": ["bf16", "8bit"], "default": "bf16"},
       {"name": "abc", "label": "ABC score", "type": "text"}
     ]

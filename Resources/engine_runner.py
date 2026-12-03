@@ -59,14 +59,16 @@ def engine_problem(engines_dir: Path, bundle_dir: Path, family: str) -> str | No
     return None
 
 
-def run_engine(*, family: str, params: dict, engines_dir: Path, bundle_dir: Path,
-               emit: Callable[..., None], label: str, job_id: int | None) -> dict:
-    """Runs music.generate once and returns its result. Raises RuntimeError on failure."""
+def _invoke_engine(*, family: str, method: str, expected_schema: str, params: dict,
+                   engines_dir: Path, bundle_dir: Path, emit: Callable[..., None],
+                   job_id: int | None) -> tuple[str, dict]:
     found = installed_folder(engines_dir, bundle_dir, family)
     if found is None:
         raise RuntimeError(engine_problem(engines_dir, bundle_dir, family))
     folder, manifest = found
     engine = manifest["name"]
+    if method not in (manifest.get("capabilities") or ["music.generate"]):
+        raise RuntimeError(f"The {engine} engine does not support {method}")
     steps = int((params.get("options") or {}).get("steps") or 0)
     env = {**os.environ, "PLUGIN_HOME": str(folder), "PLUGIN_DATA": str(folder.parent / "data"),
            "PYTHONUNBUFFERED": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TQDM_DISABLE": "1"}
@@ -81,7 +83,7 @@ def run_engine(*, family: str, params: dict, engines_dir: Path, bundle_dir: Path
             # Own process group: YuE2's plugin starts lyra.cli as a child, so stopping only the
             # plugin would leave lyra running on the GPU.
             proc = subprocess.Popen(
-                [str(folder / "venv" / "bin" / "python3"), "src/plugin.py", "music.generate", str(params_file)],
+                [str(folder / "venv" / "bin" / "python3"), "src/plugin.py", method, str(params_file)],
                 cwd=folder, env=env, stdout=result_out, stderr=subprocess.PIPE, text=True, bufsize=1,
                 start_new_session=True)
 
@@ -135,10 +137,33 @@ def run_engine(*, family: str, params: dict, engines_dir: Path, bundle_dir: Path
         message = f"{engine} failed: {detail}"[:500]
         emit("error", component="worker", level="error", message=message, job_id=job_id)
         raise RuntimeError(message)
-    if reply.get("schema") != "music.generate/1":
+    if reply.get("schema") != expected_schema:
         raise RuntimeError(f"{engine} returned an unknown result version: {reply.get('schema')}")
+    return engine, reply
+
+
+def run_engine(*, family: str, params: dict, engines_dir: Path, bundle_dir: Path,
+               emit: Callable[..., None], label: str, job_id: int | None) -> dict:
+    """Runs music.generate once and returns its result. Raises RuntimeError on failure."""
+    engine, reply = _invoke_engine(
+        family=family, method="music.generate", expected_schema="music.generate/1",
+        params=params, engines_dir=engines_dir, bundle_dir=bundle_dir, emit=emit, job_id=job_id,
+    )
     emit("log", component="model", level="info",
          message=f"{label} [{engine}] Finished: {reply['duration_sec']:.1f} s of audio in {reply['elapsed_sec']:.1f} s",
+         detail=json.dumps(reply.get("stages") or {}))
+    return reply
+
+
+def run_engine_plan(*, family: str, params: dict, engines_dir: Path, bundle_dir: Path,
+                    emit: Callable[..., None], job_id: int | None = None) -> dict:
+    """Runs music.plan once (symbolic score only) and returns its result."""
+    engine, reply = _invoke_engine(
+        family=family, method="music.plan", expected_schema="music.plan/1",
+        params=params, engines_dir=engines_dir, bundle_dir=bundle_dir, emit=emit, job_id=job_id,
+    )
+    emit("log", component="cot", level="info",
+         message=f"[{engine}] Composed symbolic score in {reply['elapsed_sec']:.1f} s",
          detail=json.dumps(reply.get("stages") or {}))
     return reply
 

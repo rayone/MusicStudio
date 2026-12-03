@@ -36,8 +36,12 @@ extension PluginHost {
 
     func pumpJobs() {
         guard runningJob == nil, !generationActive,
-              // A job whose song file is held by another writer (a rating save) waits for it.
-              let index = jobQueue.firstIndex(where: { job in job.audioPath.map { !heldPaths.contains($0) } ?? true })
+              // A job whose song file is held by another writer (a rating save) or whose plugin
+              // is updating in place waits for it.
+              let index = jobQueue.firstIndex(where: { job in
+                  if case .installing = activity[job.pluginId] { return false }
+                  return job.audioPath.map { !heldPaths.contains($0) } ?? true
+              })
         else { return }
         let job = jobQueue.remove(at: index)
         runningJob = RunningJob(token: job.token, pluginId: job.pluginId, audioPath: job.audioPath)

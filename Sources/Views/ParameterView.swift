@@ -1,291 +1,440 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 
 public struct ParameterView: View {
     @ObservedObject var vm: StudioViewModel
+    @State private var isDropTargeted = false
 
     public init(vm: StudioViewModel) {
         self.vm = vm
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("GENERATION PARAMETERS")
-                    .font(Theme.smallBold)
-                    .foregroundColor(Theme.comment)
-                Spacer()
-
-                Button(action: {
-                    vm.toggleInstrumental()
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: vm.isInstrumental ? "checkmark.square.fill" : "square")
-                        Text("Instrumental")
-                    }
-                    .font(Theme.small)
-                    .foregroundColor(vm.isInstrumental ? Theme.green : Theme.comment)
-                }
-                .buttonStyle(.plain)
-                .help("Generate an instrumental track with no vocals (collapses the Lyrics pane)")
-
-                Text(vm.selectedModelFamily.displayName)
-                    .font(Theme.smallMedium)
-                    .foregroundColor(Theme.blue)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Theme.blue.opacity(0.12))
-                    .cornerRadius(4)
-            }
-
-            // Line 1: Duration (engines that take a length) and Steps. Steps is one slider whose
-            // stops are the engine's presets (Draft, Default, Quality); an engine without presets
-            // gets a plain steps slider.
-            HStack(alignment: .top, spacing: 16) {
-                if vm.engineSupportsDuration {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Duration")
-                                .font(Theme.small)
-                                .foregroundColor(Theme.fgDark)
-                            Spacer()
-                            Text("\(Int(vm.duration))s")
-                                .font(Theme.monoBody)
-                                .foregroundColor(Theme.cyan)
-                        }
-                        Slider(value: $vm.duration, in: vm.engineSpec?.durationRange ?? 10...360, step: 5)
-                            .tint(Theme.cyan)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-
-                if let spec = vm.engineSpec, spec.control("steps") != nil {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text("Steps")
-                                .font(Theme.small)
-                                .foregroundColor(Theme.fgDark)
-                            Spacer()
-                            if let name = vm.activePreset {
-                                Text(name.capitalized)
-                                    .font(Theme.small)
-                                    .foregroundColor(Theme.comment)
-                            }
-                            Text("\(vm.steps)")
-                                .font(Theme.monoBody)
-                                .foregroundColor(Theme.purple)
-                        }
-                        stepsSlider(spec)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-
-            // Line 2: Guidance & Run Controls (Seed / Format / Batch)
-            HStack(alignment: .top, spacing: 16) {
-                // Guidance and planning, shown only for engines that list them
-                VStack(alignment: .leading, spacing: 6) {
-                    if let control = vm.engineSpec?.control("guidance"), let lo = control.min, let hi = control.max {
-                        HStack {
-                            Text(control.label)
-                                .font(Theme.small)
-                                .foregroundColor(Theme.fgDark)
-                            Spacer()
-                            Text(String(format: "%.2f", vm.guidance))
-                                .font(Theme.monoBody)
-                                .foregroundColor(Theme.yellow)
-                        }
-                        Slider(value: $vm.guidance, in: lo...hi, step: control.step ?? 0.05)
-                            .tint(Theme.yellow)
-                    }
-
-                    if let control = vm.engineSpec?.control("cot"), let values = control.values {
-                        HStack {
-                            Text("\(control.label):")
-                                .font(Theme.small)
-                                .foregroundColor(Theme.fgDark)
-                            Picker("", selection: $vm.cotMode) {
-                                ForEach(CoTMode.allCases.filter { values.contains($0.rawValue) }) { mode in
-                                    Text(mode.displayName).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .frame(maxWidth: .infinity)
-                        }
-                        .padding(.top, 2)
-                    }
-
-                    // The engine's own controls with no dedicated field, drawn from its manifest.
-                    ForEach(vm.engineSpec?.extraControls ?? [], id: \.name) { control in
-                        extraControlRow(control)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                // Column 2: Seed, Format, Batch (FR-010 / Formatting)
-                VStack(alignment: .leading, spacing: 4) {
-                    // 1st Row: Labels
-                    HStack(spacing: 8) {
-                        Text("Seed")
-                            .font(Theme.small)
-                            .foregroundColor(Theme.fgDark)
-                            .frame(width: 105, alignment: .leading)
-
-                        Spacer()
-
-                        Text("Format")
-                            .font(Theme.small)
-                            .foregroundColor(Theme.fgDark)
-                            .frame(width: 75, alignment: .leading)
-
-                        Spacer()
-
-                        Text("Batch")
-                            .font(Theme.small)
-                            .foregroundColor(Theme.fgDark)
-                            .frame(width: 55, alignment: .trailing)
-                    }
-
-                    // 2nd Row: Controls (Seed 1/4 size + lock, format dropdown, batch count)
-                    HStack(spacing: 8) {
-                        // Seed input + lock
-                        HStack(spacing: 4) {
-                            if vm.isSeedLocked {
-                                TextField("Seed", text: $vm.lockedSeedString)
-                                    .textFieldStyle(.plain)
-                                    .font(Theme.mono)
-                                    .foregroundColor(Theme.fg)
-                                    .frame(width: 65)
-                            } else {
-                                Text("Random")
-                                    .font(Theme.small)
-                                    .foregroundColor(Theme.green)
-                                    .frame(width: 65, alignment: .leading)
-                            }
-
-                            Button(action: {
-                                if vm.isSeedLocked {
-                                    vm.isSeedLocked = false
-                                    vm.lockedSeedString = ""
-                                } else {
-                                    let newSeed = Int.random(in: 100_000...999_999_999)
-                                    vm.lockedSeedString = String(newSeed)
-                                    vm.isSeedLocked = true
-                                }
-                            }) {
-                                Image(systemName: vm.isSeedLocked ? "lock.fill" : "lock.open.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(vm.isSeedLocked ? Theme.yellow : Theme.comment)
-                            }
-                            .buttonStyle(.plain)
-                            .help(vm.isSeedLocked ? "Seed is locked. Click to unlock (random per track)." : "Click to lock seed for reproducible generations.")
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .frame(width: 105)
-                        .background(Theme.bgDark)
-                        .cornerRadius(5)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(vm.isSeedLocked ? Theme.yellow : Theme.border, lineWidth: 1)
-                        )
-
-                        Spacer()
-
-                        // Format Dropdown
-                        Picker("", selection: $vm.outputFormat) {
-                            ForEach(AudioFormat.allCases) { fmt in
-                                Text(fmt.rawValue.uppercased()).tag(fmt)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .frame(width: 75)
-
-                        Spacer()
-
-                        // Batch Count — explicit label avoids the macOS menu picker's "--" state.
-                        Menu {
-                            ForEach(1...8, id: \.self) { count in
-                                Button("\(count)x") { vm.batchCount = count }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("\(vm.batchCount)x")
-                                    .font(Theme.smallMedium)
-                                    .foregroundColor(Theme.fg)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 8))
-                                    .foregroundColor(Theme.comment)
-                            }
-                            .frame(width: 55, height: 22)
-                            .background(Theme.bgDark)
-                            .cornerRadius(5)
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
-                            .contentShape(Rectangle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .frame(width: 55)
-                    }
-
-                    // Sub-caption describing seed mode behavior
-                    HStack {
-                        if vm.isSeedLocked {
-                            Text("Locked: track 1 uses \(vm.lockedSeedString.isEmpty ? "specified" : vm.lockedSeedString); batch derives deterministically.")
-                                .font(.system(size: 9))
-                                .foregroundColor(Theme.yellow)
-                                .lineLimit(1)
-                        } else {
-                            Text("Random: fresh cryptographically independent seed per track.")
-                                .font(.system(size: 9))
-                                .foregroundColor(Theme.comment)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.top, 1)
-                }
-                .frame(maxWidth: .infinity)
-            }
-            let particles = vm.compatibleParticles
-            if !particles.isEmpty {
-                particleRow(particles)
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            headerRow
+            slidersRow
+            numericExtrasRow
+            controlsStrip
         }
-        .padding(12)
+        .padding(10)
         .background(Theme.bgFloat)
         .cornerRadius(8)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isDropTargeted ? Theme.cyan : Theme.border, lineWidth: isDropTargeted ? 1.5 : 1)
+        )
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard vm.showsAbcEditor else { return false }
+            return handleAudioDrop(providers)
+        }
     }
-}
 
-extension ParameterView {
-    private func particleRow(_ particles: [MusicLoRAEntry]) -> some View {
-        let entry = particles.first { $0.id == vm.selectedParticle?.id }
-        let strength = vm.selectedParticle?.strengths["ar"] ?? 0
-        return HStack {
-            Text("Particle Effect").font(Theme.smallBold)
-            Menu(entry?.particleName ?? "None") {
-                Button("None") { vm.selectParticle(nil) }
-                ForEach(particles) { effect in
-                    Button(effect.particleName) { vm.selectParticle(effect) }
+    // MARK: - Row 0: Header + Cover Audio Upload + Instrumental + Family Badge
+
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            Text("PARAMETERS")
+                .font(Theme.smallBold)
+                .foregroundColor(Theme.comment)
+
+            Spacer(minLength: 4)
+
+            if vm.showsAbcEditor {
+                coverUploadControl
+            }
+
+            Button(action: { vm.toggleInstrumental() }) {
+                HStack(spacing: 4) {
+                    Image(systemName: vm.isInstrumental ? "checkmark.square.fill" : "square")
+                    Text("Instrumental")
+                }
+                .font(Theme.small)
+                .foregroundColor(vm.isInstrumental ? Theme.green : Theme.comment)
+            }
+            .buttonStyle(.plain)
+            .help("Generate an instrumental track with no vocals (collapses the Lyrics pane)")
+
+            Text(vm.selectedModelFamily.displayName)
+                .font(Theme.smallMedium)
+                .foregroundColor(Theme.blue)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Theme.blue.opacity(0.12))
+                .cornerRadius(4)
+        }
+    }
+
+    @ViewBuilder
+    private var coverUploadControl: some View {
+        if vm.isTranscribingCover {
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text(vm.activeCoverActivityText ?? "Working…")
+                    .font(Theme.smallMedium)
+                    .foregroundColor(Theme.cyan)
+                    .lineLimit(1)
+                if !vm.isInstallingTranscribe {
+                    Button(action: { vm.cancelCoverTranscription() }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.red)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel transcription")
                 }
             }
-            .accessibilityLabel("Particle Effect")
-            .help([entry?.prompt_hint ?? "Select a Particle Effect",
-                   vm.selectedModelFamily.rawValue == "yue2" ? "The published demos use Planning Off, without a saved score." : nil]
-                .compactMap { $0 }.joined(separator: "\n"))
-            if entry != nil {
-                Slider(value: Binding(get: { vm.selectedParticle?.strengths["ar"] ?? 0 },
-                                      set: { vm.setParticleStrength($0) }), in: 0...1, step: 0.1)
-                    .accessibilityLabel("Particle strength")
-                Text(String(format: "%.1f", strength)).font(Theme.mono)
-            } else {
-                Spacer(minLength: 0)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Theme.cyan.opacity(0.14))
+            .cornerRadius(5)
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.cyan.opacity(0.45), lineWidth: 1))
+        } else {
+            HStack(spacing: 0) {
+                Button(action: { vm.promptCoverFromAudio(task: "melody-full") }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform.badge.plus")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Cover Audio…")
+                            .font(Theme.smallMedium)
+                    }
+                    .foregroundColor(Theme.cyan)
+                    .padding(.leading, 7)
+                    .padding(.trailing, 5)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Upload an MP3, WAV, M4A, or FLAC song (or drop it here) to extract its melody score and lyrics for a cover")
+
+                Rectangle()
+                    .fill(Theme.cyan.opacity(0.3))
+                    .frame(width: 1, height: 12)
+
+                Menu {
+                    Button("Upload Audio — Melody Score (Recommended)") {
+                        vm.promptCoverFromAudio(task: "melody-full")
+                    }
+                    Button("Upload Audio — Vocal Melody Only") {
+                        vm.promptCoverFromAudio(task: "melody-vocal")
+                    }
+                    Button("Upload Audio — Melody + Chords") {
+                        vm.promptCoverFromAudio(task: "full")
+                    }
+                    Divider()
+                    Menu("Lyric Language (\(currentLanguageLabel))") {
+                        ForEach(StudioViewModel.transcribeLanguages, id: \.code) { lang in
+                            Button {
+                                vm.coverLanguage = lang.code
+                            } label: {
+                                if vm.coverLanguage == lang.code {
+                                    Label(lang.label, systemImage: "checkmark")
+                                } else {
+                                    Text(lang.label)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundColor(Theme.cyan)
+                        .frame(width: 16, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Cover transcription mode and lyric language")
+            }
+            .background(Theme.cyan.opacity(0.12))
+            .cornerRadius(5)
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.cyan.opacity(0.4), lineWidth: 1))
+            .disabled(vm.isComposingScore)
+        }
+    }
+
+    // MARK: - Row 1: Continuous Sliders (only active sliders shown — no dead space)
+
+    private var slidersRow: some View {
+        HStack(alignment: .top, spacing: 14) {
+            if vm.engineSupportsDuration {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Duration")
+                            .font(Theme.small)
+                            .foregroundColor(Theme.fgDark)
+                        Spacer()
+                        Text("\(Int(vm.duration))s")
+                            .font(Theme.monoBody)
+                            .foregroundColor(Theme.cyan)
+                    }
+                    Slider(value: $vm.duration, in: vm.engineSpec?.durationRange ?? 10...360, step: 5)
+                        .tint(Theme.cyan)
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+            } else if vm.isInstrumental, let wish = vm.engineSpec?.control("time_wish_sec"), let max = wish.max {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(wish.label)
+                            .font(Theme.small)
+                            .foregroundColor(Theme.fgDark)
+                        Spacer()
+                        Text(vm.timeWishSeconds > 0 ? "\(Int(vm.timeWishSeconds))s" : "Auto")
+                            .font(Theme.monoBody)
+                            .foregroundColor(Theme.cyan)
+                    }
+                    Slider(value: $vm.timeWishSeconds, in: 0...max, step: wish.step ?? 1)
+                        .tint(Theme.cyan)
+                        .controlSize(.small)
+                        .accessibilityLabel(wish.label)
+                }
+                .frame(maxWidth: .infinity)
+                .help("Suggest a target length for YuE2 instrumentals.")
+            }
+
+            if let control = vm.engineSpec?.control("guidance"), let lo = control.min, let hi = control.max {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(control.label)
+                            .font(Theme.small)
+                            .foregroundColor(Theme.fgDark)
+                        Spacer()
+                        Text(String(format: "%.2f", vm.guidance))
+                            .font(Theme.monoBody)
+                            .foregroundColor(Theme.yellow)
+                    }
+                    Slider(value: $vm.guidance, in: lo...hi, step: control.step ?? 0.05)
+                        .tint(Theme.yellow)
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+            }
+
+            if let spec = vm.engineSpec, spec.control("steps") != nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text("Steps")
+                            .font(Theme.small)
+                            .foregroundColor(Theme.fgDark)
+                        Spacer()
+                        if let name = vm.activePreset {
+                            Text(name.capitalized)
+                                .font(Theme.small)
+                                .foregroundColor(Theme.comment)
+                        }
+                        Text("\(vm.steps)")
+                            .font(Theme.monoBody)
+                            .foregroundColor(Theme.purple)
+                    }
+                    stepsSlider(spec)
+                }
+                .frame(maxWidth: .infinity)
             }
         }
     }
-}
 
-extension ParameterView {
-    /// Steps in increments of 2, with the engine's presets marked on the track as Draft,
-    /// Default and Quality at their step counts. Clicking a label applies that preset.
+    // Any manifest `number` extraControls (if future engines declare sliders)
+    @ViewBuilder
+    private var numericExtrasRow: some View {
+        let numeric = (vm.engineSpec?.extraControls ?? []).filter { $0.type == "number" }
+        if !numeric.isEmpty {
+            HStack(alignment: .top, spacing: 14) {
+                ForEach(numeric, id: \.name) { control in
+                    if let lo = control.min, let hi = control.max, lo < hi {
+                        let binding = Binding<Double>(
+                            get: { (vm.extraOptions[control.name] ?? control.default)?.number ?? lo },
+                            set: { vm.extraOptions[control.name] = .number($0) }
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(control.label)
+                                    .font(Theme.small)
+                                    .foregroundColor(Theme.fgDark)
+                                Spacer()
+                                Text(String(format: "%g", binding.wrappedValue))
+                                    .font(Theme.monoBody)
+                                    .foregroundColor(Theme.cyan)
+                            }
+                            Slider(value: binding, in: lo...hi, step: control.step ?? (hi - lo) / 100)
+                                .tint(Theme.cyan)
+                                .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Row 2: Dense Flow Strip of Compact Pill Controls (0 wasted space)
+
+    private var controlsStrip: some View {
+        FlowLayout(spacing: 6) {
+            // 1. Planning (`cot`)
+            if let control = vm.engineSpec?.control("cot"), let values = control.values {
+                pillMenu(prefix: "Plan", value: shortCotLabel(vm.cotMode), accent: Theme.yellow) {
+                    ForEach(CoTMode.allCases.filter { values.contains($0.rawValue) }) { mode in
+                        Button {
+                            vm.cotMode = mode
+                        } label: {
+                            if vm.cotMode == mode {
+                                Label(mode.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(mode.displayName)
+                            }
+                        }
+                    }
+                }
+                .help("Symbolic ABC planning mode before acoustic synthesis")
+            }
+
+            // 2. Engine choice controls (`ode_method`, `preview_limit`, etc.)
+            ForEach((vm.engineSpec?.extraControls ?? []).filter { $0.type == "choice" }, id: \.name) { control in
+                if let values = control.values {
+                    let current = (vm.extraOptions[control.name] ?? control.default)?.text ?? values.first ?? ""
+                    pillMenu(prefix: shortControlLabel(control), value: displayChoice(control.name, current)) {
+                        ForEach(values, id: \.self) { choice in
+                            Button {
+                                vm.extraOptions[control.name] = .text(choice)
+                            } label: {
+                                let label = menuChoiceLabel(control.name, choice)
+                                if current == choice {
+                                    Label(label, systemImage: "checkmark")
+                                } else {
+                                    Text(label)
+                                }
+                            }
+                        }
+                    }
+                    .help(controlHelp(control.name, fallback: control.label))
+                }
+            }
+
+            // 3. Seed (lockable pill)
+            seedPill
+
+            // 5. Audio Format
+            pillMenu(prefix: nil, value: vm.outputFormat.rawValue.uppercased()) {
+                ForEach(AudioFormat.allCases) { fmt in
+                    Button {
+                        vm.outputFormat = fmt
+                    } label: {
+                        if vm.outputFormat == fmt {
+                            Label(fmt.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(fmt.displayName)
+                        }
+                    }
+                }
+            }
+            .help("Output file format (WAV and FLAC preserve 24-bit audio)")
+
+            // 6. Batch Count
+            pillMenu(prefix: "Batch", value: "\(vm.batchCount)x") {
+                ForEach(1...8, id: \.self) { count in
+                    Button {
+                        vm.batchCount = count
+                    } label: {
+                        if vm.batchCount == count {
+                            Label("\(count)x", systemImage: "checkmark")
+                        } else {
+                            Text("\(count)x")
+                        }
+                    }
+                }
+            }
+            .disabled(vm.editingQueueJobId != nil)
+            .opacity(vm.editingQueueJobId != nil ? 0.45 : 1)
+            .help(vm.editingQueueJobId != nil
+                  ? "Batch count applies when queueing new tracks"
+                  : "Number of takes to enqueue in one batch")
+        }
+    }
+
+    // MARK: - Subviews & Helpers
+
+    private var seedPill: some View {
+        HStack(spacing: 4) {
+            Text("Seed")
+                .font(Theme.small)
+                .foregroundColor(Theme.comment)
+            if vm.isSeedLocked {
+                TextField("Seed", text: $vm.lockedSeedString)
+                    .textFieldStyle(.plain)
+                    .font(Theme.mono)
+                    .foregroundColor(Theme.fg)
+                    .frame(width: 62)
+            } else {
+                Text("Random")
+                    .font(Theme.smallMedium)
+                    .foregroundColor(Theme.green)
+            }
+            Button(action: {
+                if vm.isSeedLocked {
+                    vm.isSeedLocked = false
+                    vm.lockedSeedString = ""
+                } else {
+                    let newSeed = Int.random(in: 100_000...999_999_999)
+                    vm.lockedSeedString = String(newSeed)
+                    vm.isSeedLocked = true
+                }
+            }) {
+                Image(systemName: vm.isSeedLocked ? "lock.fill" : "lock.open.fill")
+                    .font(.system(size: 9))
+                    .foregroundColor(vm.isSeedLocked ? Theme.yellow : Theme.comment)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 22)
+        .background(Theme.bgDark)
+        .cornerRadius(5)
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .stroke(vm.isSeedLocked ? Theme.yellow : Theme.border, lineWidth: 1)
+        )
+        .help(vm.isSeedLocked
+              ? "Seed locked (\(vm.lockedSeedString.isEmpty ? "custom" : vm.lockedSeedString)); batches derive deterministically. Click lock to randomize."
+              : "Fresh random seed per track. Click lock to fix a reproducible seed.")
+    }
+
+    private func pillMenu<Content: View>(
+        prefix: String?,
+        value: String,
+        accent: Color = Theme.fg,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: 4) {
+                if let prefix {
+                    Text(prefix)
+                        .font(Theme.small)
+                        .foregroundColor(Theme.comment)
+                }
+                Text(value)
+                    .font(Theme.smallMedium)
+                    .foregroundColor(accent)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundColor(Theme.comment)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(Theme.bgDark)
+            .cornerRadius(5)
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
     @ViewBuilder
     private func stepsSlider(_ spec: EngineSpec) -> some View {
         if let control = spec.control("steps"), let rawLo = control.min, let rawHi = control.max {
@@ -295,68 +444,100 @@ extension ParameterView {
                 guard let steps = spec.settings(forPreset: name)["steps"]?.number else { return nil }
                 return (name, steps)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Slider(value: Binding(
                     get: { Double(vm.steps) },
                     set: { vm.steps = Int(($0 / 2).rounded()) * 2 }
                 ), in: lo...hi, step: 2)
                 .tint(Theme.purple)
+                .controlSize(.small)
                 if marks.count > 1, hi > lo {
                     GeometryReader { geo in
                         ForEach(marks, id: \.name) { mark in
                             Button(mark.name.capitalized) { vm.applyPreset(mark.name) }
                                 .buttonStyle(.plain)
-                                .font(Theme.small)
+                                .font(.system(size: 10))
                                 .foregroundColor(Double(vm.steps) == mark.steps ? Theme.purple : Theme.comment)
-                                .position(x: min(max(geo.size.width * (mark.steps - lo) / (hi - lo), 24),
-                                                 geo.size.width - 24), y: 7)
+                                .position(x: min(max(geo.size.width * (mark.steps - lo) / (hi - lo), 20),
+                                                 geo.size.width - 20), y: 6)
                         }
                     }
-                    .frame(height: 14)
+                    .frame(height: 12)
                 }
             }
         }
     }
 
-    private func extraValue(_ control: EngineSpec.Control) -> Binding<EngineValue> {
-        Binding(
-            get: { vm.extraOptions[control.name] ?? control.default ?? .number(control.min ?? 0) },
-            set: { vm.extraOptions[control.name] = $0 })
+    private var currentLanguageLabel: String {
+        StudioViewModel.transcribeLanguages.first { $0.code == vm.coverLanguage }?.label ?? vm.coverLanguage
     }
 
-    /// A manifest `choice` control as a menu, a `number` control as a slider.
-    @ViewBuilder
-    private func extraControlRow(_ control: EngineSpec.Control) -> some View {
-        let value = extraValue(control)
-        if control.type == "choice", let values = control.values {
-            HStack {
-                Text("\(control.label):")
-                    .font(Theme.small)
-                    .foregroundColor(Theme.fgDark)
-                Picker("", selection: Binding(
-                    get: { value.wrappedValue.text ?? values.first ?? "" },
-                    set: { value.wrappedValue = .text($0) })) {
-                    ForEach(values, id: \.self) { Text($0).tag($0) }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity)
-            }
-            .padding(.top, 2)
-        } else if let lo = control.min, let hi = control.max, lo < hi {
-            let number = Binding(
-                get: { value.wrappedValue.number ?? lo },
-                set: { value.wrappedValue = .number($0) })
-            HStack {
-                Text(control.label)
-                    .font(Theme.small)
-                    .foregroundColor(Theme.fgDark)
-                Spacer()
-                Text(String(format: "%g", number.wrappedValue))
-                    .font(Theme.monoBody)
-                    .foregroundColor(Theme.cyan)
-            }
-            Slider(value: number, in: lo...hi, step: control.step ?? (hi - lo) / 100)
-                .tint(Theme.cyan)
+    private func shortCotLabel(_ mode: CoTMode) -> String {
+        switch mode {
+        case .full: return "Full"
+        case .melody: return "Melody"
+        case .off: return "Off"
         }
+    }
+
+    private func shortControlLabel(_ control: EngineSpec.Control) -> String {
+        switch control.name {
+        case "ode_method": return "Solver"
+        case "preview_limit": return "Cap"
+        default: return control.label
+        }
+    }
+
+    private func displayChoice(_ controlName: String, _ raw: String) -> String {
+        switch (controlName, raw) {
+        case ("ode_method", "midpoint"): return "Midpoint"
+        case ("ode_method", "euler"): return "Euler"
+        case ("preview_limit", "full"): return "Full"
+        default: return raw.prefix(1).uppercased() + raw.dropFirst()
+        }
+    }
+
+    private func menuChoiceLabel(_ controlName: String, _ raw: String) -> String {
+        switch (controlName, raw) {
+        case ("ode_method", "midpoint"): return "Midpoint (High Quality, 2x evals)"
+        case ("ode_method", "euler"): return "Euler (Fast, 1x eval)"
+        case ("preview_limit", "full"): return "Full Song (No Cap)"
+        case ("preview_limit", _): return "\(raw) Preview Cap"
+        default: return raw.capitalized
+        }
+    }
+
+    private func controlHelp(_ controlName: String, fallback: String) -> String {
+        switch controlName {
+        case "ode_method": return "Acoustic flow-matching ODE solver: Euler runs twice as fast per step as Midpoint"
+        case "preview_limit": return "Optional semantic length ceiling for quick song previews"
+        default: return fallback
+        }
+    }
+
+    private func handleAudioDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let direct = item as? URL {
+                url = direct
+            } else {
+                url = nil
+            }
+            guard let fileURL = url else { return }
+            let ext = fileURL.pathExtension.lowercased()
+            DispatchQueue.main.async {
+                if StudioViewModel.supportedCoverAudioExtensions.contains(ext) {
+                    vm.transcribeCoverAudio(url: fileURL, task: "melody-full", language: vm.coverLanguage)
+                } else if ext == "abc", let text = try? String(contentsOf: fileURL, encoding: .utf8) {
+                    vm.abcScoreText = text
+                }
+            }
+        }
+        return true
     }
 }

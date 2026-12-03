@@ -1,7 +1,7 @@
 {
   "id": "minimax-music3",
   "name": "MiniMax Music 3",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "protocol": 1,
   "description": "MiniMax Music 3 song generation on this Mac: writes the song as audio tokens, then renders it in chunks.",
   "capabilities": ["music.generate"],

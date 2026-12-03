@@ -165,6 +165,13 @@ public final class SongwriterAPI {
         )
     }
 
+    func deleteSong(id: String) async throws {
+        guard Self.isEnabled else { throw SongwriterAPIError.disabled }
+        let root = try Self.validatedBaseURL(Self.configuredBaseURL)
+        _ = try await send("api/crafted_songs/\(id)", method: "DELETE",
+                           baseURL: root, token: Self.configuredToken)
+    }
+
     private func get<T: Decodable>(
         _ path: String,
         queryItems: [URLQueryItem] = [],
@@ -172,6 +179,21 @@ public final class SongwriterAPI {
         token: String,
         as type: T.Type
     ) async throws -> T {
+        let data = try await send(path, method: "GET", queryItems: queryItems, baseURL: baseURL, token: token)
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw SongwriterAPIError.invalidResponse
+        }
+    }
+
+    private func send(
+        _ path: String,
+        method: String,
+        queryItems: [URLQueryItem] = [],
+        baseURL: URL,
+        token: String
+    ) async throws -> Data {
         var components = URLComponents(
             url: baseURL.appendingPathComponent(path),
             resolvingAgainstBaseURL: false
@@ -179,6 +201,7 @@ public final class SongwriterAPI {
         components?.queryItems = queryItems.isEmpty ? nil : queryItems
         guard let url = components?.url else { throw SongwriterAPIError.invalidURL }
         var request = URLRequest(url: url)
+        request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
@@ -188,11 +211,7 @@ public final class SongwriterAPI {
         guard (200..<300).contains(http.statusCode) else {
             throw SongwriterAPIError.server(http.statusCode)
         }
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            throw SongwriterAPIError.invalidResponse
-        }
+        return data
     }
 
     private static func validatedBaseURL(_ value: String) throws -> URL {

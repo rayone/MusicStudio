@@ -9,6 +9,8 @@ public struct SongwriterPopoverView: View {
     @State private var hoveredRowId: String?
     @State private var list = ListModel()
     @State private var pendingQueue: PendingQueue?
+    @State private var pendingDeletion: SongwriterSongSummary?
+    @State private var deletionError: String?
 
     private enum SortColumn {
         case timestamp, title, status, genre, bpm, key, meter, type, duration, abc
@@ -249,6 +251,30 @@ public struct SongwriterPopoverView: View {
             Button("Cancel", role: .cancel) { pendingQueue = nil }
         } message: { pending in
             Text("This adds \(pending.takes.count) renders to the queue, using the current model and settings.")
+        }
+        .alert(
+            pendingDeletion.map { $0.takeCount > 1 ? "Delete take \($0.takeNumber)?" : "Delete song?" } ?? "Delete song?",
+            isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+            presenting: pendingDeletion
+        ) { take in
+            Button("Delete", role: .destructive) {
+                Task {
+                    do {
+                        try await vm.deleteSongwriterSong(id: take.id)
+                    } catch {
+                        deletionError = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { take in
+            Text("This permanently deletes the selected entry for “\(take.title)” and its revisions from Songwriter. Local renders and queued jobs are not removed.")
+        }
+        .alert("Could not delete from Songwriter",
+               isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(deletionError ?? "")
         }
     }
 
@@ -621,6 +647,18 @@ public struct SongwriterPopoverView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Import \(take.title) into the editor")
+
+                Button(role: .destructive) { pendingDeletion = take } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.red)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isLoadingSongwriter)
+                .help(take.takeCount > 1 ? "Delete this take from Songwriter" : "Delete this song from Songwriter")
+                .accessibilityLabel(take.takeCount > 1 ? "Delete take \(take.takeNumber)" : "Delete \(take.title)")
             }
             .frame(width: Col.queue, alignment: .trailing)
         }

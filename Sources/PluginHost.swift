@@ -118,6 +118,7 @@ final class PluginHost: ObservableObject {
         self.uv = uv
         self.enabled = Set(UserDefaults.standard.stringArray(forKey: Self.enabledKey) ?? [])
         refresh()
+        updateInstalledPlugins()
     }
 
     /// Installed and switched on: the app may hand it work.

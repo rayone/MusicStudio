@@ -5,6 +5,8 @@ All notable changes to MusicStudio are documented here. The format follows [Keep
 ## [Unreleased]
 
 ### Added
+- Delete a song or individual take from Songwriter using the red trash button in the Songwriter window. Local recordings and queued jobs are kept.
+- YuE2 instrumentals have an optional Time wish. Songwriter imports and direct queueing use each take's duration hint. The wish is not a hard cutoff.
 - Manage local music adapters in Settings › Models & Weights. Queue and history retain the exact effect and strength; Songwriter imports do not replace the selection. Removing an adapter does not remove recordings.
 - One LoRA Pack download per model family in Settings › Models & Weights includes every bundled adapter, including all 16 Particle Effects. Model pickers list downloaded models only. Particle Effect is the only adapter picker in Generation Parameters and appears only with compatible local effects.
 - YuE2 uses the native routed Particle Effects from the published demos, not the distilled approximations. Download the updated YuE2 LoRA Pack in Models & Weights. Effects no longer rewrite the prompt or override a supplied ABC score.

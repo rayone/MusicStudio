@@ -1,0 +1,24 @@
+{
+  "id": "transcribe",
+  "name": "SongTranscribe",
+  "version": "1.0.0",
+  "protocol": 1,
+  "description": "Transcribes any song file into an ABC melody or chord+melody score (SheetSage2 + MERT2) and section-tagged lyrics (Whisper) on this Mac so YuE2 can render covers in any style.",
+  "capabilities": ["music.transcribe"],
+  "run": ["venv/bin/python3", "src/plugin.py", "serve"],
+  "setup": ["venv/bin/python3", "src/plugin.py", "setup"],
+  "python": "3.12",
+  "platform": {"os": "macos", "arch": "arm64", "min_os": "14.0"},
+  "license": {
+    "name": "CC BY-NC 4.0 (SheetSage2 & MERT-v2-FullSong), MIT (Whisper), Apache-2.0 (plugin & mlx-yue)",
+    "file": "LICENSE.txt",
+    "commercial_use": false,
+    "summary": "Non-commercial use only: SheetSage2 and MERT-v2-FullSong weights are CC BY-NC 4.0."
+  },
+  "models": [
+    {"repo": "m-a-p/SheetSage2", "revision": "eab522a8168e8b8b8c4856bf8609cd86198f01fe", "bytes": 228740624},
+    {"repo": "m-a-p/MERT-v2-FullSong", "revision": "d8ba1c745e733b3908ce6ad16ebeb17ac7600a42", "bytes": 2529813730},
+    {"repo": "mlx-community/whisper-large-v3-turbo", "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb", "bytes": 1613977880}
+  ],
+  "memory_estimate_bytes": 10000000000
+}

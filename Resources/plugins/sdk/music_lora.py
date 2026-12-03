@@ -31,7 +31,6 @@ class Projection:
 class AdapterLayout:
     family: str
     projections: tuple[Projection, ...]
-    routed: bool = False
 
     @property
     def stages(self):
@@ -43,43 +42,6 @@ _YUE = re.compile(r"^(?:(text_encoders|diffusion_model)\.)?(?:model\.)?layers\.(
 _MINIMAX = re.compile(r"^text_encoders\.model\.layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)$")
 
 
-_ROUTED_FORMAT = "conceptmod-yue2-routed-particle-ar-v1"
-_ROUTED_MLPS = {"router": (8, 16, 16, 16, 4), "net": (12, 48, 48, 48, 8)}
-
-
-def _inspect_routed(handle, record):
-    expected = {"particles": (128, 4)}
-    targets, projections = [], []
-    for layer in range(28):
-        for projection, width in (("q_proj", 2048), ("k_proj", 1024), ("v_proj", 1024), ("o_proj", 2048)):
-            target = f"model.layers.{layer}.self_attn.{projection}"
-            targets.append(target)
-            prefix = "adapters." + target.replace(".", "-")
-            a, b, alpha = (f"{prefix}.{suffix}" for suffix in ("lora_down.weight", "lora_up.weight", "alpha"))
-            expected.update({a: (8, 2048), b: (width, 8), alpha: ()})
-            for branch, sizes in _ROUTED_MLPS.items():
-                for index, (width_in, width_out) in enumerate(zip(sizes, sizes[1:])):
-                    key = f"{prefix}.bridge.{branch}.{index * 2}"
-                    expected[key + ".weight"] = (width_out, width_in)
-                    expected[key + ".bias"] = (width_out,)
-            projections.append(Projection("ar", layer, "self_attn", projection, a, b, alpha, 8, 0, width, 1.0))
-    fields = {"rank": 8, "alpha": 8, "particles": 128, "particle_dim": 4, "bridge_width": 48,
-              "router_width": 16, "targets": targets, "architecture": {
-                  "head_dim": 128, "hidden_size": 2048, "intermediate_size": 6144,
-                  "num_attention_heads": 16, "num_hidden_layers": 28,
-                  "num_key_value_heads": 8, "vocab_size": 184704,
-              }}
-    if record.get("dummy") or any(record.get(k) != v for k, v in fields.items()):
-        raise ValueError("Incompatible YuE2 routed Particle Effects metadata")
-    if set(handle.keys()) != expected.keys():
-        raise ValueError("Incomplete or unsupported YuE2 routed Particle Effects tensors")
-    for key, shape in expected.items():
-        tensor = handle.get_slice(key)
-        if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != "F32":
-            raise ValueError(f"Invalid routed Particle Effects tensor: {key}")
-    return AdapterLayout("yue2", tuple(projections), routed=True)
-
-
 def inspect_adapter(path: Path, family: str) -> AdapterLayout:
     """Validate keys, pairs and model dimensions without loading factor tensors."""
     from safetensors import safe_open
@@ -89,14 +51,6 @@ def inspect_adapter(path: Path, family: str) -> AdapterLayout:
     groups = {}
     with safe_open(str(path), framework="numpy") as f:
         metadata = f.metadata() or {}
-        if family == "yue2" and "particles" in f.keys():
-            try:
-                record = json.loads(metadata.get("conceptmod", "{}"))
-            except (TypeError, ValueError) as error:
-                raise ValueError("Invalid routed Particle Effects metadata") from error
-            if not isinstance(record, dict) or record.get("format") != _ROUTED_FORMAT:
-                raise ValueError("Unsupported YuE2 Particle Effects format")
-            return _inspect_routed(f, record)
         try:
             trained_scale = float(metadata.get("lora_scale", "1")) if family == "yue2" else 1.0
         except (ValueError, TypeError):
@@ -173,7 +127,7 @@ def inspect_adapter(path: Path, family: str) -> AdapterLayout:
 
 
 
-def validate_descriptor(descriptor, family, *, particle=False):
+def validate_descriptor(descriptor, family):
     """Validate a host descriptor before an engine loads a model."""
     import hashlib
     if not isinstance(descriptor, dict):
@@ -196,13 +150,10 @@ def validate_descriptor(descriptor, family, *, particle=False):
     strengths = descriptor.get("strengths")
     if not isinstance(strengths, dict) or set(strengths) != set(layout.stages):
         raise ValueError("Invalid LoRA stages")
-    if particle and layout.stages != ("ar",):
-        raise ValueError("Particle Effects must target planning & tokens only")
-    maximum = 1 if particle else 2
     for value in strengths.values():
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= maximum:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 2:
             raise ValueError("Invalid adapter strength")
-    if not particle and not any(strengths.values()):
+    if not any(strengths.values()):
         raise ValueError("LoRA strengths cannot all be zero")
     if set(descriptor) - {"id", "name", "sha256", "path", "strengths", "source"}:
         raise ValueError("Invalid LoRA descriptor fields")
@@ -210,8 +161,7 @@ def validate_descriptor(descriptor, family, *, particle=False):
 
 
 def request_layouts(params, family):
-    return {key: validate_descriptor(params[key], family, particle=key == "particle")
-            for key in ("lora", "particle") if params.get(key) is not None}
+    return {"lora": validate_descriptor(params["lora"], family)} if params.get("lora") is not None else {}
 
 
 def adapter_provenance(params, layouts):
@@ -220,24 +170,6 @@ def adapter_provenance(params, layouts):
 
 def bind_stage(model, layout: AdapterLayout, tensors: dict, stage: str, strength: float):
     return bind_adapters(model, ((layout, tensors, strength),), stage)
-
-
-def routed_delta(x, down, up, cloud, router, bridge):
-    """Native YuE2 Particle Effects residual before strength and output cast."""
-    import mlx.core as mx
-    import mlx.nn as nn
-
-    def mlp(features, weights):
-        for i, (weight, bias) in enumerate(weights):
-            features = mx.addmm(bias, features, weight.T)
-            if i < len(weights) - 1:
-                features = nn.leaky_relu(features, negative_slope=0.2)
-        return features
-
-    features = x.astype(mx.float32) @ down.T
-    query = mlp(features, router)
-    context = mx.softmax((query @ cloud.T) * 0.5, axis=-1) @ cloud
-    return mlp(mx.concatenate((features, context), axis=-1), bridge) @ up.T
 
 
 def bind_adapters(model, adapters, stage):
@@ -255,11 +187,8 @@ def bind_adapters(model, adapters, stage):
 
         def __call__(self, x):
             result = self.base(x)
-            for a, b, scale, routing in self.branches:
-                if routing is None:
-                    result = result + (((x @ a.T) @ b.T) * scale).astype(result.dtype)
-                else:
-                    result = result + routed_delta(x, a, b, *routing).astype(result.dtype) * scale
+            for a, b, scale in self.branches:
+                result = result + (((x @ a.T) @ b.T) * scale).astype(result.dtype)
             return result
 
     targets = defaultdict(list)
@@ -269,14 +198,9 @@ def bind_adapters(model, adapters, stage):
         if stage not in layout.stages:
             raise ValueError(f"Unsupported LoRA stage: {stage}")
         if strength:
-            if layout.routed:
-                checks = [mx.all(mx.isfinite(tensor)) for tensor in tensors.values()]
-                checks.extend(tensors[p.alpha] == 8 for p in layout.projections)
-                if not bool(mx.all(mx.stack(checks)).item()):
-                    raise ValueError("Invalid routed Particle Effects values")
             for p in layout.projections:
                 if p.stage == stage:
-                    targets[p.layer, p.block, p.projection].append((p, tensors, strength, layout.routed))
+                    targets[p.layer, p.block, p.projection].append((p, tensors, strength))
 
     replacements = []
     for (layer, block, projection), entries in targets.items():
@@ -288,27 +212,20 @@ def bind_adapters(model, adapters, stage):
         out_dim = original.weight.shape[0]
         in_dim = (original.scales.shape[-1] * original.group_size
                   if isinstance(original, nn.QuantizedLinear) else original.weight.shape[-1])
-        for p, tensors, strength, routed in entries:
+        for p, tensors, strength in entries:
             a = tensors[p.a]
             b = tensors[p.b]
             if p.start or p.end != b.shape[0]:
                 b = b[p.start:p.end]
             if (in_dim, out_dim) != (a.shape[1], b.shape[0]):
                 raise ValueError(f"LoRA target shape mismatch: {block}.{projection}")
-            if routed:
-                prefix = p.a.removesuffix(".lora_down.weight")
-                mlps = [tuple((tensors[f"{prefix}.bridge.{branch}.{i}.weight"],
-                               tensors[f"{prefix}.bridge.{branch}.{i}.bias"]) for i in (0, 2, 4, 6))
-                        for branch in _ROUTED_MLPS]
-                branches.append((a, b, strength, (tensors["particles"], *mlps)))
-            else:
-                if not bool(mx.all(mx.isfinite(a)).item()) or not bool(mx.all(mx.isfinite(b)).item()):
-                    raise ValueError("Nonfinite LoRA factors")
-                scale = (strength * float(tensors[p.alpha].item()) / p.rank if p.alpha
-                         else strength * p.trained_scale)
-                if not math.isfinite(scale):
-                    raise ValueError("Nonfinite LoRA scale")
-                branches.append((a, b, scale, None))
+            if not bool(mx.all(mx.isfinite(a)).item()) or not bool(mx.all(mx.isfinite(b)).item()):
+                raise ValueError("Nonfinite LoRA factors")
+            scale = (strength * float(tensors[p.alpha].item()) / p.rank if p.alpha
+                     else strength * p.trained_scale)
+            if not math.isfinite(scale):
+                raise ValueError("Nonfinite LoRA scale")
+            branches.append((a, b, scale))
         replacements.append((parent, projection, original, LoRALinear(original, branches)))
     for parent, name, _, wrapper in replacements:
         setattr(parent, name, wrapper)

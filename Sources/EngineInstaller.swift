@@ -3,8 +3,8 @@ import Foundation
 /// Installs the music engines bundled in `Resources/engines` (docs/ENGINE_PLUGINS.md), each into
 /// `<engines>/<id>/<version>/` with its own Python environment. An install is complete once its
 /// `.installed` marker exists. A failed install leaves no version folder behind, and a newer
-/// version replaces the old one while keeping the engine's `data/` folder. Runs off the main
-/// thread during setup, because an install takes minutes.
+/// version reuses an existing compatible `venv` when `requirements.txt`, `engine-requirements.txt`
+/// and `python` are unchanged while keeping the engine's `data/` folder.
 enum EngineInstaller {
     /// The installer and the Create tab read the same manifest.
     typealias Manifest = EngineSpec
@@ -55,37 +55,57 @@ enum EngineInstaller {
             do {
                 try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 try fm.copyItem(at: source, to: staging)
+                let sdkDir = sdk.deletingLastPathComponent()
                 try fm.copyItem(at: sdk, to: staging.appendingPathComponent("src/plugin_rpc.py"))
-                if engine.engine.lora_stages != nil {
-                    try fm.copyItem(at: sdk.deletingLastPathComponent().appendingPathComponent("music_lora.py"),
-                                    to: staging.appendingPathComponent("src/music_lora.py"))
-                }
+                try fm.copyItem(at: sdkDir.appendingPathComponent("music_engine.py"),
+                                to: staging.appendingPathComponent("src/music_engine.py"))
+                try fm.copyItem(at: sdkDir.appendingPathComponent("music_lora.py"),
+                                to: staging.appendingPathComponent("src/music_lora.py"))
             } catch {
                 return fail("could not copy the engine: \(error.localizedDescription)")
             }
+
             let venv = staging.appendingPathComponent("venv", isDirectory: true)
             let py = venv.appendingPathComponent("bin/python3").path
-            var result = run(uv, ["venv", "--python", python, venv.path])
-            guard result.status == 0 else {
-                return fail("could not create its Python \(python) environment:\n\(tail(result.output))")
-            }
-            result = run(uv, ["pip", "install", "--python", py, "-r", staging.appendingPathComponent("requirements.txt").path])
-            guard result.status == 0 else {
-                return fail("installing its packages failed (check your network connection, then retry):\n\(tail(result.output))")
-            }
-            let enginePackage = staging.appendingPathComponent("engine-requirements.txt")
-            if fm.fileExists(atPath: enginePackage.path) {
-                // The engine package itself, without its own pins: they would replace the ones
-                // requirements.txt chose for this Python.
-                result = run(uv, ["pip", "install", "--python", py, "--no-deps", "-r", enginePackage.path])
-                guard result.status == 0 else {
-                    return fail("installing the engine package failed:\n\(tail(result.output))")
+            let statusScript = staging.appendingPathComponent("src/plugin.py").path
+
+            // Reuse an already-installed sibling venv when Python and pinned requirements match,
+            // avoiding multi-gigabyte network fetches on code-only engine updates.
+            var reusedReady = false
+            if let existingVenv = reusableVenv(in: parent, matching: staging, python: python, defaultPython: defaultPython) {
+                stage("Updating the \(engine.name) engine...")
+                if (try? fm.copyItem(at: existingVenv, to: venv)) != nil,
+                   run(py, [statusScript, "status"]).status == 0 {
+                    reusedReady = true
+                } else {
+                    try? fm.removeItem(at: venv)
                 }
             }
-            result = run(py, [staging.appendingPathComponent("src/plugin.py").path, "status"])
-            guard result.status == 0 else {
-                return fail("the installed engine does not start:\n\(tail(result.output))")
+
+            if !reusedReady {
+                var result = run(uv, ["venv", "--python", python, venv.path])
+                guard result.status == 0 else {
+                    return fail("could not create its Python \(python) environment:\n\(tail(result.output))")
+                }
+                result = pipInstall(uv: uv, python: py, args: ["-r", staging.appendingPathComponent("requirements.txt").path])
+                guard result.status == 0 else {
+                    return fail("installing its packages failed (check your network connection, then retry):\n\(tail(result.output))")
+                }
+                let enginePackage = staging.appendingPathComponent("engine-requirements.txt")
+                if fm.fileExists(atPath: enginePackage.path) {
+                    // The engine package itself, without its own pins: they would replace the ones
+                    // requirements.txt chose for this Python.
+                    result = pipInstall(uv: uv, python: py, args: ["--no-deps", "-r", enginePackage.path])
+                    guard result.status == 0 else {
+                        return fail("installing the engine package failed:\n\(tail(result.output))")
+                    }
+                }
+                result = run(py, [statusScript, "status"])
+                guard result.status == 0 else {
+                    return fail("the installed engine does not start:\n\(tail(result.output))")
+                }
             }
+
             do {
                 try Data().write(to: staging.appendingPathComponent(".installed"))
                 try? fm.removeItem(at: final)
@@ -99,6 +119,38 @@ enum EngineInstaller {
             }
         }
         return nil
+    }
+
+    /// Finds an installed sibling version whose Python and requirements match `staging` byte-for-byte.
+    private static func reusableVenv(in parent: URL, matching staging: URL, python: String, defaultPython: String) -> URL? {
+        struct PythonManifest: Decodable { let python: String? }
+        let fm = FileManager.default
+        guard let targetReq = try? Data(contentsOf: staging.appendingPathComponent("requirements.txt")) else { return nil }
+        let targetEngReq = try? Data(contentsOf: staging.appendingPathComponent("engine-requirements.txt"))
+        let entries = (try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
+        for candidate in entries.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+            let name = candidate.lastPathComponent
+            if name == "data" || name.hasPrefix(".") { continue }
+            let venv = candidate.appendingPathComponent("venv", isDirectory: true)
+            guard fm.fileExists(atPath: candidate.appendingPathComponent(".installed").path),
+                  fm.fileExists(atPath: venv.appendingPathComponent("bin/python3").path),
+                  let candReq = try? Data(contentsOf: candidate.appendingPathComponent("requirements.txt")),
+                  candReq == targetReq,
+                  (try? Data(contentsOf: candidate.appendingPathComponent("engine-requirements.txt"))) == targetEngReq,
+                  let manifestData = try? Data(contentsOf: candidate.appendingPathComponent("plugin.json")),
+                  let oldManifest = try? JSONDecoder().decode(PythonManifest.self, from: manifestData),
+                  (oldManifest.python ?? defaultPython) == python
+            else { continue }
+            return venv
+        }
+        return nil
+    }
+
+    /// Tries uv's local wheel cache (`--offline`) first so cached installs never hang on network timeouts.
+    private static func pipInstall(uv: String, python: String, args: [String]) -> (status: Int32, output: String) {
+        let offline = run(uv, ["pip", "install", "--offline", "--python", python] + args)
+        if offline.status == 0 { return offline }
+        return run(uv, ["pip", "install", "--python", python] + args)
     }
 
     private static func run(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {

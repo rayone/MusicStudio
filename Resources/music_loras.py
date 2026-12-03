@@ -22,8 +22,7 @@ _ID = re.compile(r'^(yue2|minimax_music3):([0-9a-f]{64})$')
 
 def catalog():
     directory = Path(__file__).parent
-    return (json.loads((directory / 'music_lora_catalog.json').read_text())
-            + json.loads((directory / 'particle_catalog.json').read_text()))
+    return json.loads((directory / 'music_lora_catalog.json').read_text())
 
 
 def _parse_id(identifier):
@@ -207,7 +206,7 @@ def remove(home, identifier):
 
 
 @contextmanager
-def resolve(home, selection, family, *, particle=False):
+def resolve(home, selection, family):
     """Hold the shared lock until generation has finished using the weights."""
     if selection is None:
         yield None
@@ -220,22 +219,17 @@ def resolve(home, selection, family, *, particle=False):
         raise ValueError('LoRA is incompatible with selected model')
     with _lock(home, family, digest, False):
         metadata = _read(home, identifier, verify=True)
-        if particle and metadata.get('pack') != 'particle' and not any(
-            row['id'] == identifier and row.get('pack') == 'particle' for row in catalog()
-        ):
-            raise ValueError('Not a Particle Effects adapter')
         supplied = selection.get('strengths', {})
         if not isinstance(supplied, dict) or set(supplied) - set(metadata['stages']):
             raise ValueError('Invalid LoRA stages')
         strengths = {}
-        maximum = 1 if particle else 2
         for stage in metadata['stages']:
             value = supplied.get(stage, 1.0)
             if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not 0 <= value <= maximum):
-                raise ValueError(f'Adapter strengths must be finite numbers between 0 and {maximum}')
+                    or not 0 <= value <= 2):
+                raise ValueError('Adapter strengths must be finite numbers between 0 and 2')
             strengths[stage] = float(value)
-        if not particle and not any(strengths.values()):
+        if not any(strengths.values()):
             raise ValueError('LoRA strengths cannot all be zero')
         descriptor = {key: metadata[key] for key in ('id', 'name', 'sha256', 'source') if key in metadata}
         descriptor['strengths'] = strengths

@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct QueuePopoverView: View {
     @ObservedObject var vm: StudioViewModel
+    @State private var hoveredJobId: Int?
 
     public init(vm: StudioViewModel) {
         self.vm = vm
@@ -78,61 +79,83 @@ public struct QueuePopoverView: View {
                         ForEach(Array(vm.queueJobs.enumerated()), id: \.element.id) { idx, job in
                             let isRunning = job.status == "running"
                             let isFailed = job.status == "error"
+                            let isEditable = job.status == "queued"
+                            let isEditing = isEditable && vm.editingQueueJobId == job.id
+                            let isHovered = isEditable && hoveredJobId == job.id
                             // Cumulative wall-clock until THIS job finishes: the running/first
                             // job's live-or-full estimate plus a full estimate for each job ahead.
                             let rowEta = cumulativeEta(upToIndex: idx)
+                            let length = job.timeWishSeconds.map { "~\(Int($0))s" }
+                                ?? (StudioViewModel.setsOwnLength(job.modelId) ? "auto" : "\(Int(job.duration))s")
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 8) {
-                                    Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (isRunning ? "waveform.circle.fill" : "clock.badge.plus"))
-                                        .foregroundColor(isFailed ? Theme.red : (isRunning ? Theme.green : Theme.blue))
-                                        .font(Theme.small)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text("#\(job.id)")
-                                                .font(Theme.mono)
-                                                .foregroundColor(Theme.cyan)
-                                            Text(isFailed ? "FAILED" : (isRunning ? "RUNNING" : "QUEUED"))
-                                                .font(.system(size: 9, weight: .bold))
-                                                .foregroundColor(isFailed ? Theme.red : (isRunning ? Theme.green : Theme.blue))
-                                                .padding(.horizontal, 4)
-                                                .padding(.vertical, 1)
-                                                .background((isFailed ? Theme.red : (isRunning ? Theme.green : Theme.blue)).opacity(0.15))
-                                                .cornerRadius(3)
-                                            let adapters = [job.lora, job.particle].compactMap { $0 }
-                                            Text(([job.model] + adapters.map(\.name)).joined(separator: " + "))
-                                                .help(([job.modelId] + adapters.map { "\($0.id) \($0.strengths)" }).joined(separator: "\n"))
+                                    Button(action: {
+                                        if isEditable { vm.loadQueueJob(id: job.id) }
+                                    }) {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (isRunning ? "waveform.circle.fill" : (isEditing ? "pencil.circle.fill" : "clock.badge.plus")))
+                                                .foregroundColor(isFailed ? Theme.red : (isRunning ? Theme.green : (isEditing ? Theme.cyan : Theme.blue)))
                                                 .font(Theme.small)
-                                                .foregroundColor(Theme.comment)
-                                        }
-                                        Text(job.title)
-                                            .font(Theme.small)
-                                            .foregroundColor(Theme.fg)
-                                            .lineLimit(1)
-                                        if isFailed, let error = job.error {
-                                            Text(error)
-                                                .font(.system(size: 9, design: .monospaced))
-                                                .foregroundColor(Theme.red)
-                                                .lineLimit(3)
-                                                .help(error)
-                                        }
-                                    }
 
-                                    Spacer()
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 6) {
+                                                    Text("#\(job.id)")
+                                                        .font(Theme.mono)
+                                                        .foregroundColor(Theme.cyan)
+                                                    Text(isFailed ? "FAILED" : (isRunning ? "RUNNING" : (isEditing ? "EDITING" : "QUEUED")))
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundColor(isFailed ? Theme.red : (isRunning ? Theme.green : (isEditing ? Theme.cyan : Theme.blue)))
+                                                        .padding(.horizontal, 4)
+                                                        .padding(.vertical, 1)
+                                                        .background((isFailed ? Theme.red : (isRunning ? Theme.green : (isEditing ? Theme.cyan : Theme.blue))).opacity(0.15))
+                                                        .cornerRadius(3)
+                                                    let adapters = [job.lora].compactMap { $0 }
+                                                    Text(([job.model] + adapters.map(\.name)).joined(separator: " + "))
+                                                        .help(([job.modelId] + adapters.map { "\($0.id) \($0.strengths)" }).joined(separator: "\n"))
+                                                        .font(Theme.small)
+                                                        .foregroundColor(Theme.comment)
+                                                }
+                                                Text(job.title)
+                                                    .font(Theme.small)
+                                                    .foregroundColor(Theme.fg)
+                                                    .lineLimit(1)
+                                                if isFailed, let error = job.error {
+                                                    Text(error)
+                                                        .font(.system(size: 9, design: .monospaced))
+                                                        .foregroundColor(Theme.red)
+                                                        .lineLimit(3)
+                                                        .help(error)
+                                                }
+                                            }
 
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        Text(isFailed
-                                             ? "Needs attention"
-                                             : (isRunning
-                                                ? (vm.isEtaOverrun ? "Finishing…" : "~\(StudioViewModel.humanDuration(vm.liveRemainingSeconds)) left")
-                                                : "in ~\(StudioViewModel.humanDuration(rowEta))"))
-                                            .font(Theme.mono)
-                                            .foregroundColor(isFailed ? Theme.red : (isRunning ? Theme.green : Theme.comment))
-                                            .frame(width: 90, alignment: .trailing)
-                                        Text("\(StudioViewModel.setsOwnLength(job.modelId) ? "auto" : "\(Int(job.duration))s") • \(job.steps)st")
-                                            .font(.system(size: 9, design: .monospaced))
-                                            .foregroundColor(Theme.comment)
+                                            Spacer()
+
+                                            VStack(alignment: .trailing, spacing: 2) {
+                                                Text(isFailed
+                                                     ? "Needs attention"
+                                                     : (isRunning
+                                                        ? (vm.isEtaOverrun ? "Finishing…" : "~\(StudioViewModel.humanDuration(vm.liveRemainingSeconds)) left")
+                                                        : "in ~\(StudioViewModel.humanDuration(rowEta))"))
+                                                    .font(Theme.mono)
+                                                    .foregroundColor(isFailed ? Theme.red : (isRunning ? Theme.green : Theme.comment))
+                                                    .frame(width: 90, alignment: .trailing)
+                                                HStack(spacing: 4) {
+                                                    if isEditable && (isHovered || isEditing) {
+                                                        Image(systemName: "pencil")
+                                                            .font(.system(size: 9))
+                                                            .foregroundColor(isEditing ? Theme.cyan : Theme.blue)
+                                                    }
+                                                    Text("\(length) • \(job.steps)st")
+                                                        .font(.system(size: 9, design: .monospaced))
+                                                        .foregroundColor(Theme.comment)
+                                                }
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(.plain)
+                                    .disabled(!isEditable)
+                                    .help(isEditable ? "Click to load into editor and change parameters" : (isRunning ? "Currently generating — cannot be edited" : "Failed job"))
 
                                     Button(action: { vm.stopJob(id: job.id, isRunning: isRunning) }) {
                                         Image(systemName: isRunning ? "stop.circle.fill" : (isFailed ? "xmark.circle.fill" : "trash.circle.fill"))
@@ -161,9 +184,26 @@ public struct QueuePopoverView: View {
                                 }
                             }
                             .padding(8)
-                            .background(isFailed ? Theme.red.opacity(0.06) : Theme.bgDark)
+                            .background(
+                                isFailed ? Theme.red.opacity(0.06)
+                                : (isEditing ? Theme.cyan.opacity(0.10)
+                                   : (isHovered ? Theme.bgHighlight.opacity(0.6) : Theme.bgDark))
+                            )
                             .cornerRadius(6)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke((isFailed ? Theme.red : (isRunning ? Theme.green : Theme.border)).opacity(0.5), lineWidth: 1))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6).stroke(
+                                    (isFailed ? Theme.red
+                                     : (isRunning ? Theme.green
+                                        : (isEditing ? Theme.cyan
+                                           : (isHovered ? Theme.blue : Theme.border)))).opacity(isEditing || isHovered ? 0.8 : 0.5),
+                                    lineWidth: isEditing ? 1.5 : 1
+                                )
+                            )
+                            .onHover { hovering in
+                                if isEditable {
+                                    hoveredJobId = hovering ? job.id : (hoveredJobId == job.id ? nil : hoveredJobId)
+                                }
+                            }
                         }
                     }
                 }

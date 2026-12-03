@@ -418,7 +418,7 @@ public struct OutputAndHistoryView: View {
     }
 
     private func historyRow(_ item: GenerationHistoryItem, titleWidth: CGFloat) -> some View {
-        let adapters = [item.lora, item.particle].compactMap { $0 }
+        let adapters = [item.lora].compactMap { $0 }
         return HStack(spacing: 0) {
             rowActions(item).padding(.horizontal, 4).frame(width: Col.actions)
             titleCell(item)
@@ -439,8 +439,9 @@ public struct OutputAndHistoryView: View {
             .frame(width: Col.score)
             Text(item.audio_duration.map(formatTime) ?? "—")
                 .help(item.audio_duration == nil ? "Audio length not measured yet"
-                      : (StudioViewModel.setsOwnLength(item.model) ? "The engine sets its own length"
-                                                                   : "Requested \(Int(item.duration))s"))
+                      : (item.timeWishSeconds.map { "Time wish: \(Int($0))s" }
+                         ?? (StudioViewModel.setsOwnLength(item.model) ? "The engine sets its own length"
+                                                                      : "Requested \(Int(item.duration))s")))
                 .monospacedDigit()
                 .padding(.horizontal, 4)
                 .frame(width: Col.duration, alignment: .leading)

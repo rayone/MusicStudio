@@ -13,9 +13,14 @@ extension StudioViewModel {
     /// After SongBench: the plugin draws a cover into the new song, then the worker goes on.
     func coverAfterSong(_ generationId: Int, audioPath: String, then: @escaping () -> Void) {
         guard isCoverArtInstalled else { then(); return }
+        var params: [String: Any] = ["audio_path": audioPath, "seed": generationId & 0x7FFF_FFFF,
+                                     "size": 1024]
+        if SongwriterAPI.isEnabled {
+            params["songwriter_url"] = SongwriterAPI.configuredBaseURL
+            params["songwriter_token"] = SongwriterAPI.configuredToken
+        }
         postProcessToken = plugins.run(Self.coverArtId, "cover.generate",
-                                       params: ["audio_path": audioPath, "seed": generationId & 0x7FFF_FFFF,
-                                                "size": 1024]) { [weak self] result in
+                                       params: params) { [weak self] result in
             guard let self else { return }
             self.postProcessToken = nil
             self.logCover(generationId, result)

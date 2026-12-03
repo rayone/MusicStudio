@@ -125,7 +125,8 @@ Response (v6 flat format, with legacy creative / model_inputs fallback):
   "engine_prompts": {
     "minimax": "Global Metadata\nBasic Attributes: bpm is 120. key is F#, and scale is minor. Synth-pop (Darkwave).\nGlobal Emotional Progression: ...\n\nVocal Details: ...\n\nArrangement: ...",
     "yue2": "English, 120 BPM, Synth-pop, Darkwave, intimate female lead vocals, F# minor",
-    "songbench": "Synth-pop / Darkwave, Analog Synthesizer, Drum Machine, Nocturnal, Melancholic, Intimate Female Lead, 120 BPM"
+    "songbench": "Synth-pop / Darkwave, Analog Synthesizer, Drum Machine, Nocturnal, Melancholic, Intimate Female Lead, 120 BPM",
+    "cover": "Optional scene direction for cover art (when omitted, MusicStudio derives visual direction from Application Scenarios & Imagery, story, brief, moods, and lyrics)"
   },
   "genre": "Synth-pop",
   "subgenre": "Darkwave",
@@ -152,7 +153,7 @@ MusicStudio selection behavior:
 - For YuE2, populate style and lyrics from `engine_prompts.yue2` (falling back to `model_inputs.yue2.style` or `creative.caption`).
 - For YuE2, populate the ABC editor from `abc_score` (falling back to `model_inputs.yue2.abc_score`).
 - Set Instrumental from `instrumental` (falling back to `creative.instrumental`).
-- Apply `duration_hint_sec` only as an imported suggestion; the user may change it.
+- Apply `duration_hint_sec` as an editable suggestion. For YuE2 instrumentals it supplies the Time wish, not a hard limit. When queueing Songwriter takes directly, each take uses its own hint or Auto if none was supplied.
 - Allow the user to edit imported fields before queueing.
 
 ## 3. Report generation completion and SongBench scores
