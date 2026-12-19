@@ -61,6 +61,13 @@ struct EngineSpec: Decodable, Sendable {
         let recommended_min_ram_gb: Int
         let recommended: Bool
         let required_file: String?
+        /// Repository paths this variant needs (`dir/` for a folder); nil downloads the whole repo.
+        let include: [String]?
+    }
+    /// Text and link a model license requires on the create screen.
+    struct Attribution: Decodable, Sendable {
+        let text: String
+        let url: String
     }
     struct Engine: Decodable, Sendable {
         let family: String
@@ -71,6 +78,9 @@ struct EngineSpec: Decodable, Sendable {
         let order: Int?
         let prompt_format: String?
         let songwriter_key: String?
+        /// Songwriter prompt keys to fall back on, in order, when a song has none of its own.
+        let songwriter_fallback_keys: [String]?
+        let attribution: Attribution?
         let instrumental_tag: String?
         let lyric_tags: [String]?
         let estimate: Estimate
@@ -115,8 +125,31 @@ struct EngineSpec: Decodable, Sendable {
         return values
     }
 
-    /// The caption is one comma-separated style line rather than a multi-line description.
-    var usesTagline: Bool { engine.prompt_format == "tagline" }
+    /// Prompt formatting style declared by the engine manifest.
+    enum PromptFormat: String, Sendable {
+        case structured
+        case prose
+        case tagline
+    }
+
+    var promptFormat: PromptFormat {
+        switch engine.prompt_format?.lowercased() {
+        case "tagline": return .tagline
+        case "prose": return .prose
+        default: return .structured
+        }
+    }
+
+    /// The caption is one comma-separated style line rather than a multi-line or prose description.
+    var usesTagline: Bool { promptFormat == .tagline }
+
+    var promptSectionLabel: String {
+        switch promptFormat {
+        case .tagline: return "STYLE TAGLINE"
+        case .prose: return "STYLE CAPTION"
+        case .structured: return "STRUCTURED PROMPT"
+        }
+    }
 
     /// What the lyrics hold for an instrumental take.
     var instrumentalTag: String { engine.instrumental_tag ?? "[instrumental]" }
@@ -128,6 +161,9 @@ struct EngineSpec: Decodable, Sendable {
 
     /// Key of this engine's prompt in a Songwriter song's `engine_prompts`.
     var songwriterKey: String { engine.songwriter_key ?? engine.family }
+
+    /// This engine's Songwriter prompt keys in lookup order: its own, then its fallbacks.
+    var songwriterKeys: [String] { [songwriterKey] + (engine.songwriter_fallback_keys ?? []) }
 
     /// Duration slider range.
     var durationRange: ClosedRange<Double> { (engine.min_duration_sec ?? 10)...engine.max_duration_sec }

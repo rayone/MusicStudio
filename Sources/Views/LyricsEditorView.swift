@@ -67,6 +67,56 @@ public struct ResizableEditor: View {
     }
 }
 
+/// The song title field above the lyrics. Empty uses the Songwriter title, then the
+/// selected preset's title, then Untitled.
+public struct SongTitleView: View {
+    @ObservedObject var vm: StudioViewModel
+
+    public init(vm: StudioViewModel) {
+        self.vm = vm
+    }
+
+    private var fallbackTitle: String {
+        if let sw = vm.selectedSongwriterTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !sw.isEmpty {
+            return sw
+        }
+        return "Untitled Song"
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "textformat")
+                .foregroundColor(Theme.blue)
+            Text("SONG TITLE")
+                .font(Theme.smallBold)
+                .foregroundColor(Theme.comment)
+            TextField(fallbackTitle, text: $vm.songTitle)
+                .textFieldStyle(.plain)
+                .font(Theme.body)
+                .foregroundColor(Theme.fg)
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(Theme.bgDark)
+                .cornerRadius(5)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+                .help("Names the output files, tags, and history row for this song. Selecting a style template never overwrites your song title.")
+            if !vm.songTitle.isEmpty {
+                Button("Clear") {
+                    vm.songTitle = ""
+                }
+                .buttonStyle(.plain)
+                .font(Theme.small)
+                .foregroundColor(Theme.red)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.bgFloat)
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
+    }
+}
+
 public struct LyricsEditorView: View {
     @ObservedObject var vm: StudioViewModel
 
@@ -123,6 +173,40 @@ public struct LyricsEditorView: View {
                     .foregroundColor(Theme.comment)
                     .padding(.vertical, 6)
             } else {
+                if vm.hasPendingTemplateLyricStructure, let tpl = vm.selectedTemplate {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.alignleft")
+                            .font(.system(size: 10))
+                            .foregroundColor(Theme.cyan)
+                        Text("Kept your custom lyrics. Load \(tpl.lyricSegments.count) lyric segments from “\(tpl.title)”?")
+                            .font(Theme.small)
+                            .foregroundColor(Theme.fgDark)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Load Sections") {
+                            vm.applySelectedTemplateLyricStructure()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Theme.bgDark)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Theme.cyan)
+                        .cornerRadius(4)
+                        Button(action: { vm.hasPendingTemplateLyricStructure = false }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9))
+                                .foregroundColor(Theme.comment)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.cyan.opacity(0.10))
+                    .cornerRadius(5)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.cyan.opacity(0.35), lineWidth: 1))
+                }
+
                 ResizableEditor(
                     text: $vm.lyrics,
                     height: $vm.lyricsEditorHeight,

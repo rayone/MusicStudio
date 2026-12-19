@@ -157,9 +157,9 @@ extension StudioViewModel {
             }
             let cotRaw = (value["cot"] as? String) ?? "melody"
             if let mode = CoTMode(rawValue: cotRaw), mode != .off {
-                cotMode = mode
+                cotMode = supportedPlanMode(mode)
             } else if cotMode == .off {
-                cotMode = .melody
+                cotMode = scoreFollowingMode
             }
             abcScoreText = abc
 
@@ -224,7 +224,7 @@ extension StudioViewModel {
         guard adapterSnapshot() != nil else { return }
 
         if cotMode == .off {
-            cotMode = .melody
+            cotMode = scoreFollowingMode
         }
         let runCot = cotMode.rawValue
         let runCaption = caption

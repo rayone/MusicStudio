@@ -62,6 +62,23 @@ public struct QueuePopoverView: View {
 
             Divider().background(Theme.border)
 
+            if let direct = vm.directGeneration {
+                HStack(spacing: 8) {
+                    Image(systemName: "terminal.fill").foregroundColor(Theme.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CLI GENERATION · RUNNING")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(Theme.green)
+                        Text(direct.title).font(Theme.small).foregroundColor(Theme.fg).lineLimit(1)
+                        Text(direct.model).font(Theme.mono).foregroundColor(Theme.comment).lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(8)
+                .background(Theme.green.opacity(0.08))
+                .cornerRadius(6)
+            }
+
             if vm.queueJobs.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "tray")

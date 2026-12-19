@@ -86,16 +86,18 @@ Adding an engine needs no app change. Its `plugin.json` gives everything the app
 | `order` | Sort position among engines; the lowest is the app's default family |
 | `prompt_format` | `structured` (multi-line caption) or `tagline` (one comma-separated style line). The app renders style presets into this format |
 | `songwriter_key` | Key of this engine's prompt in a Songwriter song's `engine_prompts` |
+| `songwriter_fallback_keys` | Optional. Other `engine_prompts` keys to use, in order, when a song has no prompt under `songwriter_key` |
+| `attribution` | Optional `{"text", "url"}`: a link the model license requires on the create screen. It is shown beside the family name in Generation Parameters |
 | `instrumental_tag` | What the lyrics field holds for an instrumental take |
 | `lyric_tags` | Section tags offered as buttons in the lyrics editor |
 | `estimate.seconds_per_audio_second` | Time estimate before this Mac has history for the model; measured on a reference Mac |
 | `estimate.typical_audio_sec` | Typical song length, for engines that set their own length (`supports.duration: false`) |
 | `max_duration_sec`, `min_duration_sec` | Range of the Duration control |
 | `supports.duration` | `false` hides Duration everywhere: the engine ends songs itself |
-| `variants` | The models this engine runs. `required_file` (optional) must exist in `weights_path` for the variant to count as downloaded. `options` (optional) are passed to the engine with every job for that variant |
+| `variants` | The models this engine runs. `required_file` (optional) must exist in `weights_path` for the variant to count as downloaded. `include` (optional) lists the repository paths the variant needs, with folders ending in `/`; only those are downloaded, and each folder needs its `config.json` before the variant counts as downloaded. `options` (optional) are passed to the engine with every job for that variant |
 | `presets`, `controls` | See below |
 
-The Create tab is built from this: it shows the engine's presets and only the controls it lists. A control the engine does not list is not shown, so a setting can never be displayed that the engine ignores. `steps`, `guidance`, `cot`, `abc` and `precision` have dedicated fields. Any other `number` control (a slider) or `choice` control (a menu), such as a scheduler or shift for a diffusion engine, is drawn generically, filled in by presets, and sent with each job in `options`; the worker passes on only controls the manifest declares. A variant is recommended for a Mac when it has the largest `recommended_min_ram_gb` that fits the Mac's memory.
+The Create tab is built from this: it shows the engine's presets and only the controls it lists. A control the engine does not list is not shown, so a setting can never be displayed that the engine ignores. `steps`, `guidance`, `cot`, `abc` and `precision` have dedicated fields. Any other `choice` control is drawn generically as a menu. Any other `number` control is a slider under a collapsible Advanced section. Both are filled in by presets and sent with each job in `options`; the worker passes on only controls the manifest declares. A `cot` control may offer a subset of `full`, `melody` and `off`; when a supplied score needs planning, the app picks Melody if offered, else Full. A variant is recommended for a Mac when it has the largest `recommended_min_ram_gb` that fits the Mac's memory.
 
 ## Presets
 

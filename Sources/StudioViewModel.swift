@@ -3,7 +3,7 @@ import SwiftUI
 import AVFoundation
 import AppKit
 import Combine
-import UniformTypeIdentifiers
+import Darwin
 import IOKit
 import IOKit.pwr_mgt
 
@@ -57,8 +57,13 @@ public class StudioViewModel: ObservableObject {
         displayedModelIds = rec.isEmpty ? Set(ModelCatalog.bundledModels.prefix(2).map(\.id)) : rec
     }
     // MARK: - Prompt & Lyrics Inputs
+    /// The song's title: it names the output files, tags and history row. Filled from a
+    /// Songwriter import, a reloaded render or a preset; anything typed here wins.
+    @Published public var songTitle: String = ""
     @Published public var caption: String = "Dark trap beat, 140 BPM, heavy 808s, male vocal"
-    @Published public var lyrics: String = """
+    /// Default sample lyrics shown on first launch; replaced automatically when a template
+    /// provides its own lyric segment blueprint.
+    private static let defaultSampleLyrics = """
 [verse 1]
 Neon lights reflecting on the wet pavement
 Walking through the city where the dreams are made
@@ -71,6 +76,11 @@ Electric frequency that never falls asleep
 Catch the melody, hold it in your hands
 Sound of the future rolling through the land
 """
+    @Published public var lyrics: String = StudioViewModel.defaultSampleLyrics
+    /// Tracks the last template lyric skeleton auto-loaded so switching templates cleanly
+    /// swaps skeletons while never clobbering lyrics the user actually wrote.
+    private var lastAppliedTemplateLyrics: String = ""
+    @Published public var hasPendingTemplateLyricStructure: Bool = false
     @Published public var isInstrumental: Bool = false
     @Published public var abcScoreText: String = "" {
         didSet {
@@ -79,7 +89,7 @@ Sound of the future rolling through the land
                 let hasScore = !abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 abcScoreIsUserEdited = hasScore
                 if hasScore, cotMode == .off, engineSpec?.control("abc") != nil {
-                    cotMode = .melody
+                    cotMode = scoreFollowingMode
                 }
             }
         }
@@ -116,7 +126,13 @@ Sound of the future rolling through the land
     @Published public var batchCount: Int = 1
 
     // Heights for resizable editors (persisted in UserDefaults)
-    @Published public var promptEditorHeight: CGFloat = 240 {
+    @Published public var templateLibraryHeight: CGFloat = 220 {
+        didSet { UserDefaults.standard.set(Double(templateLibraryHeight), forKey: "layoutTemplateLibraryHeight") }
+    }
+    @Published public var isTemplateLibraryCollapsed: Bool = false {
+        didSet { UserDefaults.standard.set(isTemplateLibraryCollapsed, forKey: "layoutTemplateLibraryCollapsed") }
+    }
+    @Published public var promptEditorHeight: CGFloat = 180 {
         didSet { UserDefaults.standard.set(Double(promptEditorHeight), forKey: "layoutPromptEditorHeight") }
     }
     @Published public var lyricsEditorHeight: CGFloat = 140 {
@@ -302,7 +318,6 @@ Sound of the future rolling through the land
     @Published public var editingQueueJobId: Int? = nil
     @Published public var editingQueueJobModified: Bool = false
     var editingQueueJobOriginal: QueueJobRecord? = nil
-    var editingQueueJobPreservedTitle: String? = nil
     var editingQueueJobLastAbcText: String = ""
     var editingQueueJobLastAbcPath: String? = nil
     var editingQueueJobSeed: Int = 0
@@ -330,33 +345,76 @@ Sound of the future rolling through the land
     @Published public var songwriterLastConnectedAt: Date? = nil
 
     // Presets & Templates
+    public struct TemplateMetadataFacet: Identifiable, Equatable {
+        public let id: String
+        public let label: String
+        public let count: Int
+    }
+
     @Published public var templates: [PromptTemplate] = []
     @Published public var filteredTemplates: [PromptTemplate] = []
     @Published public var selectedTemplate: PromptTemplate? = nil
+    @Published var lastAppliedAdaptation: AdaptedTemplateResult? = nil
     @Published public var templateLoadNote: String = ""
+    @Published public var showTemplateBrowser: Bool = false
+    /// "all", "universal", or a model family rawValue derived from template metadata.
+    @Published public var templateModelFilter: String = "all" {
+        didSet {
+            guard !isUpdatingTemplateFilters else { return }
+            recomputeTemplateFacets()
+            filterTemplates()
+        }
+    }
+    /// True when filtering to templates starred (`is_favorite`) in metadata.
+    @Published public var favoritesOnlyFilter: Bool = false {
+        didSet {
+            guard !isUpdatingTemplateFilters else { return }
+            recomputeTemplateFacets()
+            filterTemplates()
+        }
+    }
+    @Published public var selectedGenreFilter: String = "All" {
+        didSet {
+            guard !isUpdatingTemplateFilters else { return }
+            filterTemplates()
+        }
+    }
+    /// Dynamic model pills computed strictly from templates' `model_family` metadata (only count > 0).
+    @Published public private(set) var availableModelFacets: [TemplateMetadataFacet] = []
+    /// Dynamic genre pills computed strictly from templates' `genre` metadata (only count > 0).
+    @Published public private(set) var availableGenres: [TemplateMetadataFacet] = []
+    /// Live count of templates with `is_favorite == true` in metadata.
+    @Published public private(set) var favoriteTemplateCount: Int = 0
+    /// Dynamic advanced-filter options computed strictly from existing template metadata.
+    @Published public private(set) var availableKeys: [String] = []
+    @Published public private(set) var availableScales: [String] = []
+    @Published public private(set) var availableVocals: [String] = []
+    @Published public private(set) var availableTimeSignatures: [String] = []
+    @Published public private(set) var availableVocalRegisters: [String] = []
+    @Published public private(set) var availableLanguages: [String] = []
+    private var isUpdatingTemplateFilters = false
     @Published public var searchQuery: String = "" {
         didSet {
-            // A new search starts in best-match order; a column picked during a search stays.
-            if oldValue.trimmingCharacters(in: .whitespaces).isEmpty, isSearching {
+            let wasEmpty = oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if wasEmpty && isSearching {
                 sortColumn = "match"
                 sortAscending = true
+            } else if !isSearching && sortColumn == "match" {
+                sortColumn = "created"
+                sortAscending = false
             }
             scheduleTemplateSearch()
         }
     }
     public var isSearching: Bool { !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    /// Presets listed because their meaning matches the query, after the word matches.
+    /// Templates listed because their mood/genre synonyms match the query, after exact word matches.
     @Published public private(set) var relatedTemplateIDs: Set<String> = []
     @Published public private(set) var isFindingRelated = false
     private var presetIndex = PresetSearchIndex()
     private var searchWorkItem: DispatchWorkItem?
-    private var relatedWorkItem: DispatchWorkItem?
-    /// Related preset ids for one query, most similar first.
-    private var relatedResults: (query: String, ids: [String])?
-    private var relatedSearchRunning = false
-    /// "match" orders search results by relevance, and the full list by title.
-    @Published public var sortColumn: String = "match"
-    @Published public var sortAscending: Bool = true
+    /// "created" (newest first) by default; "match" when searching.
+    @Published public var sortColumn: String = "created"
+    @Published public var sortAscending: Bool = false
     @Published public var activeKeywords: [String] = []
     @Published public var allKeywords: [Keyword] = []
     @Published public var selectedKey: String = "All"
@@ -500,7 +558,10 @@ Sound of the future rolling through the land
     let plugins: PluginHost
     private var playbackTimer: Timer?
     private var sleepAssertionId: IOPMAssertionID = 0
-    @Published public var lastWorkerError: String? = nil
+    private var lastWorkerError: String?
+    @Published public private(set) var directGeneration: (title: String, model: String)?
+    private var externalChangeTimer: Timer?
+    private var observedDatabaseVersion: Int?
     private var workerProcess: Process?
     /// The worker's stdin, for replies to its post_process requests.
     var workerInput: FileHandle?
@@ -537,6 +598,7 @@ Sound of the future rolling through the land
                     let tail = result.output.split(separator: "\n").suffix(8).joined(separator: "\n")
                     self.appendLog(component: .db, level: .error, message: "Database migration failed", detail: tail)
                 }
+                self.loadTemplates()
                 self.loadHistory()
                 // A prior process cannot still own a live job during a new app launch. Return any
                 // orphaned running row to the front of the queue before deciding whether to resume.
@@ -591,8 +653,7 @@ Sound of the future rolling through the land
             }
         }
         self.observeNetAudioState()
-        self.observeQueueJobEdits()
-        // The network audio sidecar, schema migration and queue resume start in
+        startExternalChangePolling()
         // startEngineServices(), once the Python environment is ready.
 
         self.plugins.onLog = { [weak self] isError, message in
@@ -616,6 +677,10 @@ Sound of the future rolling through the land
             .sink { [weak self] _ in self?.startEngineServices() }
             .store(in: &netAudioCancellables)
         // Load Layout Preferences
+        let savedLibHeight = UserDefaults.standard.double(forKey: "layoutTemplateLibraryHeight")
+        if savedLibHeight >= 110 { self.templateLibraryHeight = CGFloat(savedLibHeight) }
+        self.isTemplateLibraryCollapsed = UserDefaults.standard.bool(forKey: "layoutTemplateLibraryCollapsed")
+
         let savedPromptHeight = UserDefaults.standard.double(forKey: "layoutPromptEditorHeight")
         if savedPromptHeight >= 80 { self.promptEditorHeight = CGFloat(savedPromptHeight) }
 
@@ -736,6 +801,7 @@ Sound of the future rolling through the land
                 selectedSongwriterId = song.resolvedId
                 selectedSongwriterRevision = song.revision
                 selectedSongwriterTitle = song.resolvedTitle
+                songTitle = song.resolvedTitle
                 selectedSongwriterGenre = song.resolvedGenre
                 selectedSongwriterSubgenre = song.resolvedSubgenre
                 statusText = "Imported from Songwriter: \(song.resolvedTitle) (Take \(song.revision))"
@@ -980,7 +1046,9 @@ Sound of the future rolling through the land
     }
 
     public func resetLayoutDefaultsToFactory() {
-        self.promptEditorHeight = 240
+        self.templateLibraryHeight = 220
+        self.isTemplateLibraryCollapsed = false
+        self.promptEditorHeight = 180
         self.lyricsEditorHeight = 140
         self.abcEditorHeight = 60
         self.consoleHeight = 180
@@ -988,6 +1056,8 @@ Sound of the future rolling through the land
         self.showSongwriterInHeader = true
         self.showConsoleOnLaunch = false
         self.defaultLaunchTab = .create
+        UserDefaults.standard.removeObject(forKey: "layoutTemplateLibraryHeight")
+        UserDefaults.standard.removeObject(forKey: "layoutTemplateLibraryCollapsed")
         UserDefaults.standard.removeObject(forKey: "layoutPromptEditorHeight")
         UserDefaults.standard.removeObject(forKey: "layoutLyricsEditorHeight")
         UserDefaults.standard.removeObject(forKey: "layoutAbcEditorHeight")
@@ -1034,23 +1104,16 @@ Sound of the future rolling through the land
         self.appendLog(component: .model, level: .info, message: "Selected active model: \(modelNames[id] ?? id)")
     }
 
-    /// When the model family changes, re-render the currently selected template's prompt
-    /// into the format the newly selected engine expects (its manifest's prompt_format).
+    /// When the model family changes, re-adapt the currently selected template's prompt
+    /// and model-specific metadata for the newly selected engine.
     public func rerenderCaptionForModelChange() {
-        if engineSpec?.usesTagline == true {
-            // Prefer the structured template if one is selected; otherwise collapse the
-            // current (possibly hand-typed or multi-line MiniMax) caption into a tagline.
-            if let pt = selectedTemplate {
-                self.caption = buildYuE2Tagline(from: pt)
-            } else {
-                self.caption = renderStyleTagline(from: caption)
-            }
-        } else {
-            // Switching to MiniMax: restore the structured caption from the template when available.
-            if let pt = selectedTemplate {
-                self.caption = pt.caption
-            }
-            // No template: leave the user's caption as-is (a tagline is still valid MiniMax input).
+        if let pt = selectedTemplate {
+            applyAdaptedTemplate(pt, updateTitle: false)
+        } else if engineSpec?.usesTagline == true {
+            self.caption = TemplateAdapter.collapseToTagline(caption)
+        }
+        if templateModelFilter == "compatible" {
+            filterTemplates()
         }
     }
 
@@ -1063,6 +1126,16 @@ Sound of the future rolling through the land
 
     /// False for engines that end the song themselves rather than taking a hard limit.
     var engineSupportsDuration: Bool { engineSpec?.engine.supports.duration ?? true }
+
+    /// The planning mode that renders a supplied score: Melody where the engine offers it, else Full.
+    var scoreFollowingMode: CoTMode {
+        engineSpec?.control("cot")?.values?.contains(CoTMode.melody.rawValue) == true ? .melody : .full
+    }
+
+    /// `mode` if the current engine offers it, else the mode that follows a score.
+    func supportedPlanMode(_ mode: CoTMode) -> CoTMode {
+        engineSpec?.control("cot")?.values?.contains(mode.rawValue) == true ? mode : scoreFollowingMode
+    }
 
     /// Starts a family from its engine's Default preset, with Duration kept in the engine's range.
     public func applyModelDefaults(for family: ModelFamily) {
@@ -1094,7 +1167,7 @@ Sound of the future rolling through the land
         if let value = settings["cot"]?.text, let mode = CoTMode(rawValue: value) {
             let hasActiveUserScore = abcScoreIsUserEdited && !abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if mode == .off && hasActiveUserScore && engineSpec?.control("abc") != nil {
-                if cotMode == .off { cotMode = .melody }
+                if cotMode == .off { cotMode = scoreFollowingMode }
                 appendLog(component: .abc, level: .info,
                           message: "Kept Planning (\(cotMode.displayName)) so your active ABC score is not discarded",
                           detail: "cot=\(cotMode.rawValue)")
@@ -1292,7 +1365,7 @@ Sound of the future rolling through the land
 
     // MARK: - Template & Style Library
     public func loadTemplates() {
-        templateLoadNote = "Loading presets..."
+        templateLoadNote = "Loading templates..."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let items = DB.shared.fetchTemplates()
             let kws = DB.shared.fetchKeywords()
@@ -1303,21 +1376,266 @@ Sound of the future rolling through the land
                 self.templates = items
                 self.presetIndex = index
                 self.allKeywords = kws
+                if let selId = self.selectedTemplate?.id {
+                    self.selectedTemplate = items.first { $0.id == selId }
+                }
                 self.templateLoadNote = ""
+                self.recomputeTemplateFacets()
                 self.filterTemplates()
             }
         }
     }
 
+    public func hasAvailableModel(for family: ModelFamily) -> Bool {
+        resolvedAvailableModelId(for: family, preferredModelId: nil) != nil
+    }
+
+    public func resolvedAvailableModelId(for family: ModelFamily, preferredModelId: String? = nil) -> String? {
+        if let preferred = preferredModelId,
+           !preferred.isEmpty,
+           availableModels.contains(preferred),
+           ModelFamily.of(modelId: preferred) == family {
+            return preferred
+        }
+        let candidates = ModelCatalog.models(for: family).filter { availableModels.contains($0.id) }
+        return (candidates.first(where: \.recommended) ?? candidates.first)?.id
+    }
+
+    public func switchToModelFamily(_ family: ModelFamily, preferredModelId: String? = nil) {
+        guard let targetId = resolvedAvailableModelId(for: family, preferredModelId: preferredModelId) else { return }
+        selectModel(id: targetId)
+    }
+
+    private static func normalizedGenreBucket(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if let slash = text.range(of: " / ") {
+            text = String(text[..<slash.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        if let withRange = text.range(of: " with ", options: .caseInsensitive) {
+            text = String(text[..<withRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        guard !text.isEmpty, text.count <= 24 else { return nil }
+        let upper = Set(["edm", "r&b", "uk"])
+        if text == text.lowercased() {
+            text = text.split(separator: " ").map { word -> String in
+                let w = String(word)
+                return upper.contains(w) ? w.uppercased() : w.capitalized
+            }.joined(separator: " ")
+        }
+        return text
+    }
+
+    private func recomputeTemplateFacets() {
+        // 1. Dynamic model facets derived strictly from templates' `model_family` metadata.
+        var modelCounts: [String: (label: String, count: Int)] = [:]
+        var favCount = 0
+        var keySet = Set<String>()
+        var scaleSet = Set<String>()
+        var vocalSet = Set<String>()
+        var meterSet = Set<String>()
+        var registerSet = Set<String>()
+        var langSet = Set<String>()
+
+        for t in templates {
+            let modelKey = t.normalizedModelFamily ?? "universal"
+            let modelLabel = t.shortModelBadge
+            let existingModel = modelCounts[modelKey]
+            modelCounts[modelKey] = (label: existingModel?.label ?? modelLabel, count: (existingModel?.count ?? 0) + 1)
+
+            if t.is_favorite { favCount += 1 }
+            if let k = t.key?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty { keySet.insert(k) }
+            if let s = t.scale?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty { scaleSet.insert(s) }
+            let v = t.isInstrumentalTemplate ? "instrumental" : t.vocal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !v.isEmpty && v != "unknown" { vocalSet.insert(v) }
+            let ts = t.time_signature.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ts.isEmpty { meterSet.insert(ts) }
+            if let reg = t.vocal_register?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !reg.isEmpty && reg != "none" {
+                registerSet.insert(reg)
+            }
+            let lang = t.language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !lang.isEmpty && lang != "unknown" { langSet.insert(lang) }
+        }
+
+        availableModelFacets = modelCounts
+            .filter { $0.value.count > 0 }
+            .map { TemplateMetadataFacet(id: $0.key, label: $0.value.label, count: $0.value.count) }
+            .sorted { a, b in
+                if a.count != b.count { return a.count > b.count }
+                return a.label.localizedStandardCompare(b.label) == .orderedAscending
+            }
+        favoriteTemplateCount = favCount
+        availableKeys = keySet.sorted()
+        availableScales = scaleSet.sorted()
+        availableVocals = vocalSet.sorted()
+        availableTimeSignatures = meterSet.sorted()
+        availableVocalRegisters = registerSet.sorted()
+        availableLanguages = langSet.sorted()
+
+        // Auto-clear active model/favorite filters if their metadata bucket no longer exists (e.g. after delete).
+        isUpdatingTemplateFilters = true
+        if templateModelFilter != "all" && !availableModelFacets.contains(where: { $0.id == templateModelFilter }) {
+            templateModelFilter = "all"
+        }
+        if favoritesOnlyFilter && favCount == 0 {
+            favoritesOnlyFilter = false
+        }
+        isUpdatingTemplateFilters = false
+
+        // 2. Dynamic genre facets derived strictly from `genre` metadata of templates matching
+        // the active model & favorites filters, so genre pills and counts are always live & exact.
+        var genreCounts: [String: (label: String, count: Int)] = [:]
+        for t in templates {
+            if favoritesOnlyFilter && !t.is_favorite { continue }
+            if templateModelFilter != "all" {
+                let modelKey = t.normalizedModelFamily ?? "universal"
+                if modelKey != templateModelFilter { continue }
+            }
+            if let bucket = Self.normalizedGenreBucket(t.genre) {
+                let key = bucket.lowercased()
+                let existing = genreCounts[key]
+                genreCounts[key] = (label: existing?.label ?? bucket, count: (existing?.count ?? 0) + 1)
+            }
+        }
+
+        availableGenres = genreCounts
+            .filter { $0.value.count > 0 }
+            .map { TemplateMetadataFacet(id: $0.value.label, label: $0.value.label, count: $0.value.count) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.label < $1.label }
+
+        // Auto-clear selected genre if no templates remain for it.
+        if selectedGenreFilter != "All" && !availableGenres.contains(where: { $0.label.caseInsensitiveCompare(selectedGenreFilter) == .orderedSame }) {
+            isUpdatingTemplateFilters = true
+            selectedGenreFilter = "All"
+            isUpdatingTemplateFilters = false
+        }
+    }
+
     public func selectTemplate(_ pt: PromptTemplate) {
         self.selectedTemplate = pt
-        if engineSpec?.usesTagline == true {
-            self.caption = buildYuE2Tagline(from: pt)
-        } else {
-            self.caption = pt.caption
+
+        // Model-specific template: switch directly to its model family when installed locally.
+        // Note: selecting a template NEVER overwrites the user's song title — a template
+        // defines the vibe, style, prompt, lyric segments, model, and parameters.
+        if let targetFamily = pt.modelFamily, targetFamily != selectedModelFamily,
+           let targetModelId = resolvedAvailableModelId(for: targetFamily, preferredModelId: pt.model_id) {
+            selectModel(id: targetModelId)
+            self.statusText = "Switched to \(selectedModelFamily.displayName) · \(pt.title)"
+            return
         }
-        self.statusText = "Selected style: \(pt.title)"
+
+        // Reset engine controls to clean defaults before applying the template's metadata so
+        // values from a previous template do not bleed into this one.
+        applyModelDefaults(for: selectedModelFamily)
+        applyAdaptedTemplate(pt, updateTitle: false)
+        self.statusText = "Applied template: \(pt.title) (\(selectedModelFamily.displayName))"
     }
+
+    /// True when the lyrics editor contains actual user-written lines (not empty, not the
+    /// initial sample, and not an unfilled `[Section]` skeleton).
+    public var hasCustomLyrics: Bool {
+        let trimmed = lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return false }
+        if trimmed == Self.defaultSampleLyrics.trimmingCharacters(in: .whitespacesAndNewlines) { return false }
+        if !lastAppliedTemplateLyrics.isEmpty && trimmed == lastAppliedTemplateLyrics.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return false
+        }
+        // If every non-empty line is just a `[Section]` tag, treat it as an unfilled blueprint.
+        let nonEmpty = trimmed.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let onlyTags = !nonEmpty.isEmpty && nonEmpty.allSatisfy { $0.hasPrefix("[") && $0.hasSuffix("]") }
+        return !onlyTags
+    }
+
+    /// Applies the selected template's lyric segments into the Lyrics editor on demand.
+    public func applySelectedTemplateLyricStructure() {
+        guard let adapted = lastAppliedAdaptation, !adapted.lyricStructure.isEmpty else { return }
+        if isInstrumental { isInstrumental = false }
+        self.lyrics = adapted.lyricStructure
+        self.lastAppliedTemplateLyrics = adapted.lyricStructure
+        self.hasPendingTemplateLyricStructure = false
+        self.statusText = "Loaded lyric segments from template"
+    }
+
+    /// Suggests a genre/vibe name (never a song title) when saving a new template from the editor.
+    public func suggestedNewTemplateName() -> String {
+        if let sel = selectedTemplate, !sel.title.isEmpty {
+            return sel.title
+        }
+        if let swGenre = selectedSongwriterGenre, !swGenre.isEmpty {
+            if let swSub = selectedSongwriterSubgenre, !swSub.isEmpty, swSub.caseInsensitiveCompare(swGenre) != .orderedSame {
+                return "\(swGenre) \(swSub)"
+            }
+            return swGenre
+        }
+        return ""
+    }
+
+    /// Generates and applies model-specific prompt text, lyric segments, and controls for `pt`.
+    public func applyAdaptedTemplate(_ pt: PromptTemplate, updateTitle: Bool = false) {
+        let adapted = TemplateAdapter.adapt(pt, for: selectedModelFamily, spec: engineSpec)
+        self.caption = adapted.caption
+        self.isInstrumental = adapted.isInstrumental
+
+        if !adapted.lyricStructure.isEmpty && !adapted.isInstrumental {
+            if !hasCustomLyrics {
+                self.lyrics = adapted.lyricStructure
+                self.lastAppliedTemplateLyrics = adapted.lyricStructure
+                self.hasPendingTemplateLyricStructure = false
+            } else {
+                self.hasPendingTemplateLyricStructure = true
+            }
+        } else {
+            self.hasPendingTemplateLyricStructure = false
+        }
+
+        if let dur = adapted.duration {
+            self.duration = dur
+        }
+        if let tw = adapted.timeWishSeconds {
+            self.timeWishSeconds = tw
+        } else if !engineSupportsDuration && !adapted.isInstrumental {
+            self.timeWishSeconds = 0
+        }
+        if let st = adapted.steps {
+            self.steps = st
+        }
+        if let g = adapted.guidance {
+            self.guidance = g
+        }
+        if let cot = adapted.cotMode {
+            let hasActiveUserScore = abcScoreIsUserEdited && !abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !(cot == .off && hasActiveUserScore && engineSpec?.control("abc") != nil) {
+                self.cotMode = cot
+            }
+        }
+        // Merge generated/restored engine controls (e.g. ACE Music bpm, keyscale, timesignature, sampler)
+        if !adapted.extraOptions.isEmpty {
+            var merged = self.extraOptions
+            for (k, v) in adapted.extraOptions {
+                merged[k] = v
+            }
+            self.extraOptions = merged
+        }
+        self.lastAppliedAdaptation = adapted
+        self.updatePreClickEta()
+    }
+
+    /// Serializes the active model's current parameters for saving alongside a model-specific template.
+    public func currentModelParamsJSON() -> String? {
+        var obj: [String: Any] = [:]
+        if engineSpec?.control("steps") != nil { obj["steps"] = steps }
+        if engineSpec?.control("guidance") != nil { obj["guidance"] = guidance }
+        if engineSpec?.control("cot") != nil { obj["cot"] = cotMode.rawValue }
+        for (k, v) in extraOptions {
+            if case .text(let s) = v, s == "auto" { continue }
+            obj[k] = v.jsonValue
+        }
+        guard !obj.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        return str
+    }
+
     public func createTemplate(
         title: String,
         genre: String,
@@ -1333,8 +1651,14 @@ Sound of the future rolling through the land
         caption: String = "",
         moods: [String] = [],
         instruments: [String] = [],
-        tags: [String] = []
+        tags: [String] = [],
+        model_family: String? = nil,
+        duration: Double? = nil,
+        model_params: String? = nil,
+        instrumental: Bool = false,
+        lyric_structure: String = ""
     ) -> PromptTemplate? {
+        let now = Date().timeIntervalSince1970
         let newId = DB.shared.saveTemplate(
             title: title,
             genre: genre,
@@ -1350,10 +1674,16 @@ Sound of the future rolling through the land
             caption: caption,
             moods: moods,
             instruments: instruments,
-            tags: tags
+            tags: tags,
+            model_family: model_family,
+            model_id: model_family == selectedModelFamily.rawValue ? selectedModel : nil,
+            duration: duration,
+            model_params: model_params,
+            instrumental: instrumental,
+            lyric_structure: lyric_structure
         )
         guard newId > 0 else {
-            statusText = "Failed to create preset '\(title)'"
+            statusText = "Failed to create template '\(title)'"
             return nil
         }
 
@@ -1363,7 +1693,71 @@ Sound of the future rolling through the land
             genre: genre,
             subgenre: subgenre,
             source: "User",
-            format: "adapted",
+            format: model_family == nil ? "universal" : "adapted",
+            bpm: bpm,
+            key: key,
+            scale: scale,
+            vocal: instrumental ? "instrumental" : vocal,
+            time_signature: time_signature,
+            vocal_register: vocal_register,
+            language: instrumental ? "instrumental" : language,
+            moods: moods,
+            instruments: instruments,
+            tags: tags,
+            caption: caption,
+            caption_flat: caption,
+            pro_tip: pro_tip,
+            is_user: true,
+            is_favorite: false,
+            created_at: now,
+            updated_at: now,
+            model_family: model_family,
+            model_id: model_family == selectedModelFamily.rawValue ? selectedModel : nil,
+            duration: duration,
+            model_params: model_params,
+            instrumental: instrumental,
+            lyric_structure: lyric_structure
+        )
+        self.templates.insert(newTemplate, at: 0)
+        self.presetIndex = PresetSearchIndex(presets: self.templates)
+        self.selectedTemplate = newTemplate
+        self.recomputeTemplateFacets()
+        self.filterTemplates()
+        self.statusText = "Saved template '\(title)'"
+        appendLog(component: .template, level: .info, message: "Created template '\(title)' #\(newId)", detail: "genre=\(genre) model=\(model_family ?? "universal")")
+        loadTemplates()
+        return newTemplate
+    }
+
+    public func updateTemplate(
+        id: String,
+        title: String,
+        genre: String,
+        subgenre: String = "",
+        bpm: Int? = nil,
+        key: String? = nil,
+        scale: String? = nil,
+        vocal: String = "unknown",
+        time_signature: String = "4/4",
+        vocal_register: String? = nil,
+        language: String = "english",
+        pro_tip: String = "",
+        caption: String = "",
+        moods: [String] = [],
+        instruments: [String] = [],
+        tags: [String] = [],
+        model_family: String? = nil,
+        duration: Double? = nil,
+        model_params: String? = nil,
+        instrumental: Bool = false,
+        lyric_structure: String = ""
+    ) {
+        guard let intId = Int(id) else { return }
+        let ok = DB.shared.updateTemplate(
+            id: intId,
+            title: title,
+            genre: genre,
+            subgenre: subgenre,
             bpm: bpm,
             key: key,
             scale: scale,
@@ -1371,134 +1765,159 @@ Sound of the future rolling through the land
             time_signature: time_signature,
             vocal_register: vocal_register,
             language: language,
+            pro_tip: pro_tip,
+            caption: caption,
             moods: moods,
             instruments: instruments,
             tags: tags,
-            caption: caption,
-            caption_flat: caption,
-            pro_tip: pro_tip,
-            is_user: true
+            model_family: model_family,
+            duration: duration,
+            model_params: model_params,
+            instrumental: instrumental,
+            lyric_structure: lyric_structure
         )
-        self.selectedTemplate = newTemplate
-        self.statusText = "Created preset '\(title)'"
-        appendLog(component: .template, level: .info, message: "Created preset '\(title)' #\(newId)", detail: "genre=\(genre) bpm=\(bpm.map { "\($0)" } ?? "—")")
-        loadTemplates()
-        return newTemplate
+        if ok {
+            statusText = "Updated template '\(title)'"
+            appendLog(component: .template, level: .info, message: "Updated template '\(title)' #\(id)")
+            loadTemplates()
+        }
+    }
+
+    public func duplicateTemplate(_ pt: PromptTemplate) {
+        _ = createTemplate(
+            title: "\(pt.title) Copy",
+            genre: pt.genre,
+            subgenre: pt.subgenre,
+            bpm: pt.bpm,
+            key: pt.key,
+            scale: pt.scale,
+            vocal: pt.vocal,
+            time_signature: pt.time_signature,
+            vocal_register: pt.vocal_register,
+            language: pt.language,
+            pro_tip: pt.pro_tip,
+            caption: pt.caption,
+            moods: pt.moods,
+            instruments: pt.instruments,
+            tags: pt.tags,
+            model_family: pt.normalizedModelFamily,
+            duration: pt.duration,
+            model_params: pt.model_params,
+            instrumental: pt.isInstrumentalTemplate,
+            lyric_structure: pt.lyric_structure
+        )
+    }
+
+    public func toggleFavoriteTemplate(_ pt: PromptTemplate) {
+        guard let intId = Int(pt.id) else { return }
+        let next = !pt.is_favorite
+        DB.shared.setTemplateFavorite(id: intId, isFavorite: next)
+        if let idx = templates.firstIndex(where: { $0.id == pt.id }) {
+            templates[idx].is_favorite = next
+        }
+        if selectedTemplate?.id == pt.id {
+            selectedTemplate?.is_favorite = next
+        }
+        recomputeTemplateFacets()
+        filterTemplates()
     }
 
     public func deleteTemplate(id: String) {
         guard let intId = Int(id) else { return }
         let title = templates.first(where: { $0.id == id })?.title ?? id
-        DB.shared.deleteTemplate(id: intId)
-        appendLog(component: .template, level: .info, message: "Deleted preset '\(title)' #\(id)", detail: "id=\(id)")
+        let deleted = DB.shared.deleteTemplate(id: intId)
+        guard deleted else {
+            appendLog(component: .template, level: .error, message: "Failed to delete template '\(title)' #\(id)")
+            self.statusText = "Could not delete template '\(title)'"
+            return
+        }
+        appendLog(component: .template, level: .info, message: "Deleted template '\(title)' #\(id)", detail: "id=\(id)")
+        // Update in-memory list, search index, dynamic pill counts, and filtered results synchronously
+        // so every pill count and row reflects the deletion immediately with zero lag.
+        self.templates.removeAll { $0.id == id }
+        self.presetIndex = PresetSearchIndex(presets: self.templates)
         if selectedTemplate?.id == id {
             selectedTemplate = nil
+            lastAppliedAdaptation = nil
         }
-        self.statusText = "Deleted preset '\(title)'"
+        self.recomputeTemplateFacets()
+        self.filterTemplates()
+        self.statusText = "Deleted template '\(title)'"
         loadTemplates()
     }
 
-    /// Build the authoritative YuE2 comma-separated style tagline from a template's
-    /// structured fields (language -> genre -> vocal character -> instruments -> mood -> BPM).
-    /// This uses the discrete DB columns/keywords rather than parsing the prose caption,
-    /// so section headers like "Global Metadata" never leak into the output.
     public func buildYuE2Tagline(from pt: PromptTemplate) -> String {
-        var bits: [String] = []
-
-        // 1. Language
-        let lang = pt.language.lowercased()
-        if lang == "instrumental" {
-            // handled by instruments/vocal below
-        } else if !lang.isEmpty {
-            bits.append(lang.capitalized)
-        }
-
-        // 2. Genre / subgenre
-        var genres: [String] = []
-        if !pt.genre.isEmpty { genres.append(pt.genre.lowercased()) }
-        if !pt.subgenre.isEmpty && pt.subgenre.lowercased() != pt.genre.lowercased() {
-            genres.append(pt.subgenre.lowercased())
-        }
-        if !genres.isEmpty { bits.append(genres.joined(separator: " / ")) }
-
-        // 3. Vocal character
-        if pt.vocal.lowercased() == "instrumental" {
-            bits.append("instrumental, no vocals")
-        } else {
-            var voc: [String] = []
-            if let reg = pt.vocal_register, reg != "none", !reg.isEmpty { voc.append(reg.lowercased()) }
-            if !pt.vocal.isEmpty && pt.vocal.lowercased() != "unknown" { voc.append(pt.vocal.lowercased()) }
-            if !voc.isEmpty { bits.append(voc.joined(separator: " ") + " vocal") }
-        }
-
-        // 4. Instruments (core palette + keyword instruments)
-        if let palette = pt.core_palette, !palette.isEmpty, palette.count < 60 {
-            bits.append(palette.lowercased())
-        }
-        let instr = pt.instruments.prefix(4).map { $0.lowercased() }
-        for i in instr where !bits.joined(separator: " ").contains(i) {
-            bits.append(i)
-        }
-
-        // 5. Mood / groove
-        let moods = pt.moods.prefix(3).map { $0.lowercased() }
-        for m in moods where !bits.joined(separator: " ").contains(m) {
-            bits.append(m)
-        }
-
-        // 6. BPM & meter
-        if let bpm = pt.bpm { bits.append("\(bpm) BPM") }
-        if pt.time_signature != "4/4" { bits.append("\(pt.time_signature) time") }
-
-        let line = bits.filter { !$0.isEmpty }.joined(separator: ", ")
-        return line.isEmpty ? renderStyleTagline(from: pt.caption_flat.isEmpty ? pt.caption : pt.caption_flat) : line
+        TemplateAdapter.buildTagline(from: pt)
     }
 
-    /// Fallback tagline extractor for raw text with no structured fields (e.g. hand-typed captions).
     public func renderStyleTagline(from raw: String) -> String {
-        let sectionHeaders: Set<String> = ["global metadata", "vocal details", "arrangement", "lyrics"]
-        let lines = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        var bits = [String]()
-        for ln in lines {
-            let lower = ln.lowercased()
-            // Skip pure section headers ("Global Metadata", "Arrangement", etc.)
-            if sectionHeaders.contains(lower.replacingOccurrences(of: ":", with: "").trimmingCharacters(in: .whitespaces)) { continue }
-            if lower.hasSuffix(":") { continue }
-            if let colon = ln.firstIndex(of: ":") {
-                let val = String(ln[ln.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                if !val.isEmpty && val.count < 90 {
-                    bits.append(val)
-                }
-            } else if ln.count < 90 && !ln.hasPrefix("[") {
-                bits.append(ln)
-            }
-        }
-        if !bits.isEmpty {
-            return bits.prefix(6).joined(separator: ", ")
-        }
-        return raw
+        TemplateAdapter.collapseToTagline(raw)
     }
+
     public func scheduleTemplateSearch() {
         searchWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.filterTemplates() }
         searchWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-        scheduleRelatedSearch()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
 
-    /// One search for the preset library, like a web search:
-    /// 1. Word matches: every query word must appear (as the start of a word), ranked
-    ///    title, then style, then description (see `PresetSearchIndex`).
-    /// 2. Related presets: similar in meaning by the embedding index, listed after the
-    ///    word matches. Filters and keyword chips apply to both.
+    public func resetTemplateFilters() {
+        isUpdatingTemplateFilters = true
+        searchQuery = ""
+        templateModelFilter = "all"
+        favoritesOnlyFilter = false
+        selectedGenreFilter = "All"
+        activeKeywords.removeAll()
+        selectedKey = "All"
+        selectedScale = "All"
+        selectedVocal = "All"
+        selectedTimeSignature = "All"
+        selectedVocalRegister = "All"
+        selectedLanguage = "All"
+        isUpdatingTemplateFilters = false
+        recomputeTemplateFacets()
+        filterTemplates()
+    }
+
+    public var hasActiveTemplateFilters: Bool {
+        templateModelFilter != "all"
+            || favoritesOnlyFilter
+            || selectedGenreFilter != "All"
+            || !activeKeywords.isEmpty
+            || selectedKey != "All"
+            || selectedScale != "All"
+            || selectedVocal != "All"
+            || selectedTimeSignature != "All"
+            || selectedVocalRegister != "All"
+            || selectedLanguage != "All"
+    }
+
     public func filterTemplates() {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let terms = PresetSearchIndex.terms(query)
         let chipTerms = activeKeywords.map(PresetSearchIndex.terms).filter { !$0.isEmpty }
+
         let passes: (PromptTemplate) -> Bool = { [self] t in
+            if favoritesOnlyFilter && !t.is_favorite { return false }
+
+            if templateModelFilter != "all" {
+                let modelKey = t.normalizedModelFamily ?? "universal"
+                if modelKey != templateModelFilter { return false }
+            }
+
+            if selectedGenreFilter != "All" {
+                let bucket = Self.normalizedGenreBucket(t.genre) ?? t.genre
+                let matchesGenre = bucket.caseInsensitiveCompare(selectedGenreFilter) == .orderedSame
+                    || t.genre.localizedCaseInsensitiveContains(selectedGenreFilter)
+                    || t.subgenre.localizedCaseInsensitiveContains(selectedGenreFilter)
+                if !matchesGenre { return false }
+            }
             if selectedKey != "All" && t.key != selectedKey { return false }
             if selectedScale != "All" && t.scale?.lowercased() != selectedScale.lowercased() { return false }
-            if selectedVocal != "All" && t.vocal.lowercased() != selectedVocal.lowercased() { return false }
+            if selectedVocal != "All" {
+                let v = t.isInstrumentalTemplate ? "instrumental" : t.vocal.lowercased()
+                if v != selectedVocal.lowercased() { return false }
+            }
             if selectedTimeSignature != "All" && t.time_signature != selectedTimeSignature { return false }
             if selectedVocalRegister != "All" && (t.vocal_register ?? "").lowercased() != selectedVocalRegister.lowercased() { return false }
             if selectedLanguage != "All" && t.language.lowercased() != selectedLanguage.lowercased() { return false }
@@ -1507,17 +1926,16 @@ Sound of the future rolling through the land
         }
 
         var matches: [(template: PromptTemplate, score: Double)] = []
-        var related: [PromptTemplate] = []
+        var related: [(template: PromptTemplate, score: Double)] = []
         if terms.isEmpty {
             matches = templates.filter(passes).map { ($0, 0) }
         } else {
             for t in templates where passes(t) {
-                if let score = presetIndex.score(id: t.id, terms: terms) { matches.append((t, score)) }
-            }
-            if let rel = relatedResults, rel.query == query {
-                let matched = Set(matches.map(\.template.id))
-                let byId = Dictionary(uniqueKeysWithValues: templates.map { ($0.id, $0) })
-                related = rel.ids.compactMap { byId[$0] }.filter { !matched.contains($0.id) && passes($0) }
+                if let score = presetIndex.score(id: t.id, terms: terms) {
+                    matches.append((t, score))
+                } else if let relScore = presetIndex.relatedScore(id: t.id, terms: terms) {
+                    related.append((t, relScore))
+                }
             }
         }
 
@@ -1529,21 +1947,34 @@ Sound of the future rolling through the land
         } else {
             orderedMatches = matches.map(\.template).sorted(by: columnOrder)
         }
-        // Related presets keep similarity order unless a column sort was picked.
-        let orderedRelated = sortColumn == "match" ? related : related.sorted(by: columnOrder)
+
+        let orderedRelated: [PromptTemplate]
+        if sortColumn == "match" && !terms.isEmpty {
+            orderedRelated = related.sorted { a, b in
+                a.score != b.score ? a.score > b.score : columnOrder(a.template, b.template)
+            }.prefix(20).map(\.template)
+        } else {
+            orderedRelated = related.map(\.template).sorted(by: columnOrder).prefix(20).map { $0 }
+        }
+
         relatedTemplateIDs = Set(orderedRelated.map(\.id))
         filteredTemplates = orderedMatches + orderedRelated
     }
 
-    /// Column order; "match" falls back to title. Ties break by title, then id.
     private func columnOrder(_ a: PromptTemplate, _ b: PromptTemplate) -> Bool {
         let order: ComparisonResult
         switch sortColumn {
+        case "created", "match":
+            let leftTs = a.isCurated ? 0.0 : a.created_at
+            let rightTs = b.isCurated ? 0.0 : b.created_at
+            order = leftTs == rightTs ? .orderedSame : (leftTs < rightTs ? .orderedAscending : .orderedDescending)
         case "genre":
             order = a.genre.localizedStandardCompare(b.genre)
         case "bpm":
             let left = a.bpm ?? 0, right = b.bpm ?? 0
             order = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
+        case "model":
+            order = a.shortModelBadge.localizedStandardCompare(b.shortModelBadge)
         default:
             order = a.title.localizedStandardCompare(b.title)
         }
@@ -1554,52 +1985,15 @@ Sound of the future rolling through the land
         return sortAscending ? order == .orderedAscending : order == .orderedDescending
     }
 
-    /// Waits for typing to pause before the embedding search; queries under 3 characters
-    /// get word matches only.
-    private func scheduleRelatedSearch() {
-        relatedWorkItem?.cancel()
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard query.count >= 3, relatedResults?.query != query else { return }
-        let work = DispatchWorkItem { [weak self] in self?.runRelatedSearch() }
-        relatedWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
-    }
-
-    /// Runs one embedding search at a time. A query typed meanwhile runs when this one
-    /// finishes; results for an old query are kept but never shown for a new one.
-    private func runRelatedSearch() {
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard query.count >= 3, relatedResults?.query != query else {
-            isFindingRelated = false
-            return
+    public func toggleKeyword(_ term: String) {
+        let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if let idx = activeKeywords.firstIndex(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            activeKeywords.remove(at: idx)
+        } else {
+            activeKeywords.append(clean)
         }
-        guard !relatedSearchRunning else { return }
-        relatedSearchRunning = true
-        isFindingRelated = true
-        let py = pythonBin, script = studioScript, db = dbPath
-        let env = engineEnvironment.merging([
-            "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TQDM_DISABLE": "1", "TRANSFORMERS_VERBOSITY": "error",
-        ]) { $1 }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let output = EngineProcess.run(python: py, arguments: [script, "--db", db, "search", query, "--limit", "60"],
-                                           environment: env).output
-            let ids = PresetSearchIndex.relatedIDs(fromEngineOutput: output)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.relatedSearchRunning = false
-                if ids == nil {
-                    self.appendLog(component: .search, level: .warn, message: "Related-preset search unavailable; showing word matches only",
-                                   detail: String(output.suffix(300)))
-                }
-                self.relatedResults = (query, ids ?? [])
-                if self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query {
-                    self.isFindingRelated = false
-                    self.filterTemplates()
-                } else {
-                    self.runRelatedSearch()
-                }
-            }
-        }
+        filterTemplates()
     }
 
     public func removeKeyword(_ term: String) {
@@ -1674,14 +2068,14 @@ Sound of the future rolling through the land
         let runGuidance = guidance
         let runFormat = outputFormat.rawValue
         let runModel = selectedModel
-        // If the user has an active custom/transcribed ABC score in YuE2 while Planning was set
-        // to Off, promote Planning to Melody so the score is rendered rather than silently dropped.
+        // If the user has an active custom/transcribed ABC score while Planning was set to Off,
+        // switch to the engine's score-following mode so the score is rendered, not dropped.
         let trimmedAbc = abcScoreText.trimmingCharacters(in: .whitespacesAndNewlines)
         if engineSpec?.control("abc") != nil, abcScoreIsUserEdited, !trimmedAbc.isEmpty, cotMode == .off {
-            cotMode = .melody
+            cotMode = scoreFollowingMode
             appendLog(component: .abc, level: .info,
-                      message: "Switched Planning from Off to Melody to render your ABC score",
-                      detail: "cot=melody")
+                      message: "Switched Planning from Off to \(cotMode.displayName) to render your ABC score",
+                      detail: "cot=\(cotMode.rawValue)")
         }
         let runAbc = (!usesAbcScore || trimmedAbc.isEmpty) ? nil : abcScoreText
         let runCot = cotMode.rawValue
@@ -1696,8 +2090,9 @@ Sound of the future rolling through the land
             "options": runOptions
         ]
         paramsObj.merge(adapters) { _, snapshot in snapshot }
-        if let title = selectedTemplate?.title, !title.isEmpty {
-            paramsObj["title"] = title
+        let typedTitle = songTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typedTitle.isEmpty {
+            paramsObj["title"] = typedTitle
         }
         if let t = selectedTemplate, !(t.subgenre.isEmpty && t.genre.isEmpty) {
             paramsObj["genre"] = t.genre
@@ -1742,6 +2137,7 @@ Sound of the future rolling through the land
         let count = self.batchCount
         let isLocked = self.isSeedLocked
         let lockedVal = Int(self.lockedSeedString.trimmingCharacters(in: .whitespaces))
+        let linkedPromptId = self.selectedTemplate.flatMap { Int($0.id) }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var position = DB.shared?.nextQueuedPosition() ?? 1
@@ -1763,7 +2159,8 @@ Sound of the future rolling through the land
                     lyrics: runLyrics,
                     seed: jobSeed,
                     params: paramsJson,
-                    position: position
+                    position: position,
+                    promptId: linkedPromptId
                 ) ?? -1
                 position += 1
 
@@ -1958,7 +2355,7 @@ Sound of the future rolling through the land
                         self.isSeedLocked = true
                     }
                     if let rawCot = msg.cot, let mode = CoTMode(rawValue: rawCot), mode != .off {
-                        self.cotMode = mode
+                        self.cotMode = self.supportedPlanMode(mode)
                     }
                     let elapsed = msg.elapsed_sec ?? 0
                     self.statusText = String(format: "Composed ABC score in %.1fs — edit if desired, then Add to Queue", elapsed)
@@ -1979,6 +2376,7 @@ Sound of the future rolling through the land
                 } else if msg.event == "complete", let item = msg.item {
                     DB.shared.invalidateCalibrationCache()
                     self.loadHistory()
+                    self.loadTemplates()
                     self.refreshQueueDepth()
                     self.generationStartTime = nil
                     self.liveRemainingSeconds = 0
@@ -2082,6 +2480,38 @@ Sound of the future rolling through the land
         songwriterLocalState = state
         songwriterListVersion &+= 1
     }
+    /// Observe another `studio.py` process without taking ownership of its work.
+    private func startExternalChangePolling() {
+        guard externalChangeTimer == nil else { return }
+        observedDatabaseVersion = DB.shared.dataVersion()
+        refreshDirectGenerationStatus()
+        externalChangeTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollExternalChanges() }
+        }
+    }
+
+    private func pollExternalChanges() {
+        let version = DB.shared.dataVersion()
+        refreshDirectGenerationStatus()
+        guard version != observedDatabaseVersion else { return }
+        observedDatabaseVersion = version
+        loadHistory()
+        loadTemplates()
+        refreshQueueDepth()
+    }
+
+    private func refreshDirectGenerationStatus() {
+        let path = "\(dbPath).direct-generation.json"
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pid = status["pid"] as? Int, pid > 0,
+              kill(pid_t(pid), 0) == 0 || errno == EPERM else {
+            directGeneration = nil
+            return
+        }
+        directGeneration = (status["title"] as? String ?? "Untitled",
+                            status["model"] as? String ?? "Direct CLI")
+    }
 
     public func loadHistory() {
         self.history = DB.shared.fetchGenerations().sorted(using: historySortOrder)
@@ -2167,6 +2597,8 @@ Sound of the future rolling through the land
             selectedSongwriterGenre = nil
             selectedSongwriterSubgenre = nil
         }
+        let reloadedTitle = item.title ?? selectedSongwriterTitle ?? ""
+        songTitle = reloadedTitle == "Untitled" ? "" : reloadedTitle
 
         // Seed (lock to reproduce)
         self.lockedSeedString = String(item.seed)

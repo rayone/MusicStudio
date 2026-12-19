@@ -41,5 +41,9 @@ Weights are fetched from Hugging Face when you click Download in the Model Manag
 |---|---|
 | MiniMax Music 3 (4bit, 6bit, mxfp8, 8bit, bf16) | `mlx-community/MiniMax-Music3-*` |
 | YuE2-3B (8bit, bf16) | `vanch007/mlx-Yue2-3B`, VAE `m-a-p/YuE2-Vae` |
+| ACE Music V1 Flash (bf16) | `ACE-Music/ACE-Music-V1-Flash`, revision `24af681c` |
 | Qwen3-Embedding-0.6B (AI Search) | `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ` |
 | MuQ (SongBench only) | `OpenMuQ/MuQ-large-msd-iter` |
+
+
+**ACE Music V1 Flash.** ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved. The `acemusic` inference package is Apache-2.0. Both texts are in [`Resources/engines/acemusic/LICENSE.txt`](Resources/engines/acemusic/LICENSE.txt). The license allows commercial use up to US$500,000 yearly revenue. Offering ACE Music as a music-generation service needs a separate license. Products that use it must show "ACE Music" linked to [acemusic.ai](https://acemusic.ai), which MusicStudio does in Generation Parameters while an ACE Music model is selected.

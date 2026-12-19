@@ -9,7 +9,7 @@ public enum UserRating {
 }
 
 // MARK: - CoT Mode for YuE2
-public enum CoTMode: String, CaseIterable, Identifiable, Codable {
+public enum CoTMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case full = "full"
     case melody = "melody"
     case off = "off"
@@ -40,7 +40,7 @@ public enum CoTMode: String, CaseIterable, Identifiable, Codable {
 }
 
 // MARK: - Audio Formats
-public enum AudioFormat: String, CaseIterable, Identifiable, Codable {
+public enum AudioFormat: String, CaseIterable, Identifiable, Codable, Sendable {
     case wav = "wav"
     case mp3 = "mp3"
     case m4a = "m4a"
@@ -175,6 +175,17 @@ public struct PromptTemplate: Identifiable, Codable, Hashable, Sendable {
     public var variations: [String]
     public var pro_tip: String
     public var is_user: Bool = false
+    public var is_favorite: Bool = false
+    public var created_at: Double = 0
+    public var updated_at: Double = 0
+    public var model_family: String? = nil
+    public var model_id: String? = nil
+    public var generation_id: Int? = nil
+    public var duration: Double? = nil
+    public var model_params: String? = nil
+    public var instrumental: Bool = false
+    public var lyric_structure: String = ""
+
     public init(
         id: String,
         title: String,
@@ -199,7 +210,17 @@ public struct PromptTemplate: Identifiable, Codable, Hashable, Sendable {
         key_elements: [String] = [],
         variations: [String] = [],
         pro_tip: String = "",
-        is_user: Bool = false
+        is_user: Bool = false,
+        is_favorite: Bool = false,
+        created_at: Double = 0,
+        updated_at: Double = 0,
+        model_family: String? = nil,
+        model_id: String? = nil,
+        generation_id: Int? = nil,
+        duration: Double? = nil,
+        model_params: String? = nil,
+        instrumental: Bool = false,
+        lyric_structure: String = ""
     ) {
         self.id = id
         self.title = title
@@ -225,6 +246,128 @@ public struct PromptTemplate: Identifiable, Codable, Hashable, Sendable {
         self.variations = variations
         self.pro_tip = pro_tip
         self.is_user = is_user
+        self.is_favorite = is_favorite
+        self.created_at = created_at
+        self.updated_at = updated_at
+        self.model_family = model_family
+        self.model_id = model_id
+        self.generation_id = generation_id
+        self.duration = duration
+        self.model_params = model_params
+        self.instrumental = instrumental
+        self.lyric_structure = lyric_structure
+    }
+
+    /// Individual lyric segment tags (e.g. `["[Intro]", "[Verse 1]", "[Chorus]", ...]`).
+    public var lyricSegments: [String] {
+        lyric_structure
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("[") && $0.hasSuffix("]") }
+    }
+
+    /// Short section names without brackets or cues, e.g. `["Intro", "Verse 1", "Chorus", "Outro"]`.
+    public var lyricSegmentShortNames: [String] {
+        lyricSegments.map { raw in
+            let inner = String(raw.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            if let dash = inner.range(of: " - ") {
+                return String(inner[..<dash.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+            return inner
+        }
+    }
+
+    public var isGenerated: Bool {
+        source.caseInsensitiveCompare("Generated") == .orderedSame || generation_id != nil
+    }
+
+    public var isCurated: Bool {
+        !is_user && !isGenerated
+    }
+
+    public var normalizedModelFamily: String? {
+        let trimmed = (model_family ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public var isUniversal: Bool { normalizedModelFamily == nil }
+
+    public var isInstrumentalTemplate: Bool {
+        instrumental || vocal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "instrumental"
+    }
+
+    public var modelFamily: ModelFamily? {
+        normalizedModelFamily.map(ModelFamily.init(rawValue:))
+    }
+
+    public var shortModelBadge: String {
+        guard let fam = normalizedModelFamily else { return "Universal" }
+        switch fam {
+        case "acemusic": return "ACE Flash"
+        case "minimax_music3": return "MiniMax 3"
+        case "yue2": return "YuE2"
+        default: return ModelFamily(rawValue: fam).displayName
+        }
+    }
+
+    public var keyScaleDisplay: String? {
+        guard let k = key?.trimmingCharacters(in: .whitespaces), !k.isEmpty else { return nil }
+        if let s = scale?.trimmingCharacters(in: .whitespaces), !s.isEmpty {
+            return "\(k) \(s)"
+        }
+        return k
+    }
+
+    public var createdDate: Date? {
+        created_at > 0 ? Date(timeIntervalSince1970: created_at) : nil
+    }
+
+    public var parsedModelParams: [String: Any] {
+        guard let raw = model_params, !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [:] }
+        return obj
+    }
+
+    private static let exactDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    private static let sameYearDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    private static let otherYearDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, yyyy"
+        return f
+    }()
+
+    public var exactCreatedText: String {
+        if isCurated && created_at <= 0 { return "Built-in starter template" }
+        guard let date = createdDate else { return isCurated ? "Built-in starter template" : "—" }
+        return Self.exactDateFormatter.string(from: date)
+    }
+
+    public var compactCreatedText: String {
+        if isCurated && created_at <= 0 { return "Built-in" }
+        guard let date = createdDate else { return isCurated ? "Built-in" : "—" }
+        let now = Date()
+        let delta = now.timeIntervalSince(date)
+        if delta >= 0 && delta < 60 { return "Just now" }
+        if delta >= 0 && delta < 3600 { return "\(Int(delta / 60))m ago" }
+        if delta >= 0 && delta < 86400 { return "\(Int(delta / 3600))h ago" }
+        let cal = Calendar.current
+        if cal.isDateInYesterday(date) { return "Yesterday" }
+        if cal.component(.year, from: date) == cal.component(.year, from: now) {
+            return Self.sameYearDateFormatter.string(from: date)
+        }
+        return Self.otherYearDateFormatter.string(from: date)
     }
 }
 
@@ -444,11 +587,15 @@ public struct SongwriterSongDetail: Codable, Hashable {
 
     public var resolvedId: String { id }
     public var resolvedTitle: String { title }
-    /// This engine's prompt: its `engine_prompts` entry, else its legacy `model_inputs` entry
-    /// (a style line for tagline engines, a caption otherwise), else the song's caption.
+    /// This engine's prompt: its `engine_prompts` entry (then any fallback key the engine names),
+    /// else its legacy `model_inputs` entry (a style line for tagline engines, a caption otherwise),
+    /// else the song's caption.
     func resolvedPrompt(for spec: EngineSpec?) -> String {
+        let keys = spec?.songwriterKeys ?? [""]
+        if let prompt = keys.lazy.compactMap({ self.engine_prompts?[$0] }).first(where: { !$0.isEmpty }) {
+            return prompt
+        }
         let key = spec?.songwriterKey ?? ""
-        if let prompt = engine_prompts?[key] { return prompt }
         let input = model_inputs?[key]
         let legacy = spec?.usesTagline == true ? (input?.style ?? input?.caption) : (input?.caption ?? input?.style)
         return legacy ?? creative?.caption ?? ""

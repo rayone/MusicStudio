@@ -34,6 +34,7 @@ extension StudioViewModel {
             $selectedSongwriterTitle.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $selectedSongwriterGenre.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $selectedSongwriterSubgenre.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $songTitle.dropFirst().map { _ in () }.eraseToAnyPublisher(),
         ]
 
         Publishers.MergeMany(publishers)
@@ -148,7 +149,6 @@ extension StudioViewModel {
         editingQueueJobId = nil
         editingQueueJobOriginal = nil
         editingQueueJobModified = false
-        editingQueueJobPreservedTitle = nil
         editingQueueJobLastAbcText = ""
         editingQueueJobLastAbcPath = nil
     }
@@ -194,10 +194,9 @@ extension StudioViewModel {
         ]
         paramsObj.merge(adapters) { _, snapshot in snapshot }
 
-        if let title = selectedTemplate?.title, !title.isEmpty {
-            paramsObj["title"] = title
-        } else if let preservedTitle = editingQueueJobPreservedTitle, !preservedTitle.isEmpty {
-            paramsObj["title"] = preservedTitle
+        let typedTitle = songTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typedTitle.isEmpty {
+            paramsObj["title"] = typedTitle
         }
         if let t = selectedTemplate, !(t.subgenre.isEmpty && t.genre.isEmpty) {
             paramsObj["genre"] = t.genre
@@ -353,8 +352,8 @@ extension StudioViewModel {
         }
         isLoadingEngineScore = false
 
-        // Songwriter metadata & preserved title
-        editingQueueJobPreservedTitle = paramsObj["title"] as? String
+        // Title & Songwriter metadata
+        songTitle = (paramsObj["title"] as? String) ?? (paramsObj["songwriter_title"] as? String) ?? ""
         if let swId = paramsObj["songwriter_id"] as? String, !swId.isEmpty {
             selectedSongwriterId = swId
             selectedSongwriterRevision = paramsObj["songwriter_revision"] as? Int

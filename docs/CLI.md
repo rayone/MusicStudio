@@ -158,13 +158,15 @@ The JSON result reports `renamed`, `missing`, and each planned or completed move
 
 ### generate
 
-Render one song directly, outside the queue.
+Render one or more takes directly, outside the queue, with optional staged post-processing plugins.
 
 ```sh
 studio.py generate [--model ID] [--title TEXT] [--caption TEXT | --style TEXT] [--lyrics TEXT]
                    [--duration SEC] [--steps N] [--guidance X | --cfg-scale X]
-                   [--seed N] [--format wav|mp3|m4a|flac]
+                   [--seed N] [--count N] [--format wav|mp3|m4a|flac]
                    [--cot full|melody|off] [--abc-file PATH]
+                   [--plugins none|all|songbench,coverartgen] [--songbench] [--cover-art]
+                   [--cover-size PX]
 ```
 
 | Option | Default | Notes |
@@ -178,31 +180,71 @@ studio.py generate [--model ID] [--title TEXT] [--caption TEXT | --style TEXT] [
 | `--steps` | 30 for MiniMax, 32 for YuE2 | |
 | `--guidance` | 1.7 for MiniMax, 1.0 for YuE2 | Takes priority over `--cfg-scale`. |
 | `--cfg-scale` | | Alias used when `--guidance` is not given. |
-| `--seed` | random below 1,000,000,000 | Fix this to reproduce a result. |
+| `--seed` | random below 1,000,000,000 | Fix this to reproduce a result. With `--count N`, seeds increment (`seed + 0 .. seed + N-1`). |
+| `--count` | `1` | Render `N` takes in one warm engine `serve` session before unloading the music model. |
 | `--format` | `mp3` | Delivered format. |
-| `--cot` | `full` | YuE2 planning mode. Ignored by MiniMax. |
-| `--abc-file` | | YuE2 only: an ABC score to plan around (use with `--cot full` or `melody`). Ignored if the file doesn't exist. |
+| `--cot` | `full` | YuE2 / ACE planning mode. Ignored by MiniMax. |
+| `--abc-file` | | ACE / YuE2: an ABC score to plan around (use with `--cot full` or `melody`). Ignored if the file doesn't exist. |
+| `--plugins` | `none` | Post-processing plugins to run after audio finishes: `none`, `all`, or comma-separated IDs (`songbench,coverartgen`; aliases `cover-art`, `soundbench` also accepted). |
+| `--songbench` | off | Shorthand to enable SongBench scoring after audio generation. |
+| `--cover-art` | off | Shorthand to enable CoverArtGen artwork embedding after audio generation. |
+| `--cover-size` | `1024` | Square cover art pixel size (`256–2048`, multiple of `16`) when `coverartgen` is active. |
 
 What happens:
 
 1. MiniMax prompts are checked against the 4,500-token budget and trailing lyric lines are trimmed if needed.
-2. The model renders `[Song Title].[Take Number].wav` in the output folder. Take numbers are reserved per sanitized title before rendering, with collision checks across delivered formats and companions; failed renders can leave gaps. YuE2 also writes `<name>.abc` when it plans a score.
-3. The WAV is normalised to −14 LUFS / −1 dBTP and the original kept as `<name>_raw.wav`.
-4. The track is analysed (tempo, key, spectral and loudness metrics).
-5. For non-WAV formats it is converted and the WAV removed.
-6. Tags are written and the generation is added to the database, so it appears in the app's history.
+2. When `--count > 1`, the music engine runs in a single persistent `serve` session so weights load once across all takes, then unloads and exits before any post-processing plugins start.
+3. Each rendered WAV is normalised to −14 LUFS / −1 dBTP (keeping `<name>_raw.wav`), DSP-analysed, converted to the target format, tagged, recorded in SQLite, and auto-saved as a reusable template.
+4. If `--plugins` / `--songbench` / `--cover-art` are enabled, plugins run **staged** (one heavyweight model at a time): SongBench loads once, scores all takes and saves `SB_*` tags + DB rows, unloads; then CoverArtGen loads once, generates & embeds covers for all takes, and unloads.
+5. For the duration of a direct render, `generate` writes `<db>.direct-generation.json` containing its PID, start time, model and title.
 
-`generate` does not run SongBench and does not report to Songwriter; the queue worker does both.
+### plugins
+
+```sh
+studio.py plugins list
+```
+
+Prints a JSON array of all bundled and installed plugins (`id`, `name`, `version`, `installed`, `capabilities`, `post_process`, `memory_estimate_bytes`, `description`).
+
+### post-process
+
+Run installed post-processing plugins (`songbench`, `coverartgen`) in **staged batches** over existing generations or audio files — loading each plugin model once for the whole batch and unloading it before the next plugin starts.
+
+```sh
+# Score and draw covers for specific generation IDs
+studio.py post-process --plugins songbench,coverartgen --generation-ids 101,102,103
+
+# Backfill all existing library tracks missing scores or embedded cover art
+studio.py post-process --plugins all --missing
+
+# Draw covers only for specific files
+studio.py post-process --cover-art --audio /path/to/song1.mp3 /path/to/song2.mp3
+```
+
+| Option | Default | Notes |
+|---|---|---|
+| `--plugins` | `all` (if no shorthand flag) | `all`, `none`, or comma-separated plugin IDs (`songbench,coverartgen`). |
+| `--songbench` / `--cover-art` | off | Shorthand flags to run specific plugins. |
+| `--cover-size` | `1024` | Square cover art pixel size (`256–2048`, multiple of `16`). |
+| `--generation-ids` | | Comma-separated or repeatable generation IDs from SQLite. |
+| `--audio` | | One or more audio file paths (linked automatically if already in SQLite). |
+| `--missing` | off | Automatically select existing tracks lacking completed SongBench scores and/or embedded cover art. |
+| `--limit` | `0` (all) | Max tracks to select with `--missing`. |
+| `--force` | off | Re-run plugins even when a track already has a score or embedded cover art. |
 
 ### worker
 
 ```sh
-studio.py worker
+studio.py worker [--post-process]
+studio.py worker [--plugins none|all|songbench,coverartgen] [--songbench] [--cover-art] [--batch-plugins]
 ```
 
-Processes the database job queue, which is what the app runs when you click Queue. On start it applies migrations, retries failed Songwriter reports, marks interrupted SongBench runs as failed, and returns jobs stuck in `running` to the queue. It then takes `queued` jobs in order, runs `generate` for each, runs SongBench on the result, and reports linked songs to Songwriter. It exits after the queue has been empty for about a second.
+Processes the database job queue. On start it applies migrations, retries failed Songwriter reports, marks interrupted SongBench runs as failed, and returns jobs stuck in `running` to the queue.
 
-Jobs are added by the app. Avoid running a second worker while the app is processing the queue.
+- With `--post-process` (used by the macOS app), the worker hands each song to the app's plugin host over stdin/stdout.
+- On the CLI, pass `--plugins` / `--songbench` / `--cover-art` to run plugins directly. Add `--batch-plugins` to drain **all** queued audio jobs first with a warm `EngineSession` (unloading only on engine family switches), unload the music engine, and then run each requested plugin once across all newly generated songs.
+
+Avoid running a second worker while the app is processing the queue.
 
 ### songbench
 

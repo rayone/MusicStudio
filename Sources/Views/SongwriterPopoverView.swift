@@ -230,8 +230,10 @@ public struct SongwriterPopoverView: View {
             footer
         }
         .padding(16)
-        .frame(width: 1060, height: 600, alignment: .topLeading)
+        .frame(minWidth: 760, idealWidth: 1060, maxWidth: .infinity,
+               minHeight: 440, idealHeight: 620, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.bgFloat)
+        .resizableSheet(minWidth: 760, minHeight: 440)
         .onAppear {
             rebuildList()
             if vm.isSongwriterEnabled {

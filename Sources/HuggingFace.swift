@@ -122,6 +122,7 @@ public final class HuggingFaceClient: NSObject, ObservableObject {
     public func downloadModel(
         repoId: String,
         subfolder: String? = nil,
+        include: [String]? = nil,
         destinationDir: URL,
         onProgress: @escaping (HFDownloadProgress) -> Void
     ) async throws {
@@ -133,6 +134,10 @@ public final class HuggingFaceClient: NSObject, ObservableObject {
             guard item.type == "file" else { return false }
             if let sub = subfolder, !sub.isEmpty {
                 return item.path.hasPrefix("\(sub)/")
+            }
+            // A variant that names its paths downloads only those (folders end in "/").
+            if let include {
+                return include.contains { $0.hasSuffix("/") ? item.path.hasPrefix($0) : item.path == $0 }
             }
             return true
         }

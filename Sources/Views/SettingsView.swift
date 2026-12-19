@@ -19,9 +19,10 @@ public struct SettingsView: View {
             contentPane
                 .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 780, idealWidth: 840, maxWidth: 1000, minHeight: 560, idealHeight: 620, maxHeight: 800)
+        .frame(minWidth: 760, idealWidth: 860, maxWidth: .infinity, minHeight: 540, idealHeight: 640, maxHeight: .infinity)
         .background(Theme.bgDark)
         .preferredColorScheme(.dark)
+        .resizableSheet(minWidth: 760, minHeight: 540)
     }
 
     // MARK: - Sidebar
@@ -960,6 +961,7 @@ struct ModelsSettingsSection: View {
                             try? await hf.downloadModel(
                                 repoId: model.repo_id,
                                 subfolder: model.subfolder,
+                                include: model.include,
                                 destinationDir: dest,
                                 onProgress: { _ in }
                             )
@@ -1358,6 +1360,21 @@ struct LayoutSettingsSection: View {
                         .foregroundColor(Theme.comment)
                 }
 
+                // Template Library Height
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Template Library Height")
+                            .font(Theme.smallMedium)
+                            .foregroundColor(Theme.fgDark)
+                        Spacer()
+                        Text("\(Int(vm.templateLibraryHeight)) pt")
+                            .font(Theme.mono)
+                            .foregroundColor(Theme.fg)
+                    }
+                    Slider(value: $vm.templateLibraryHeight, in: 110...500, step: 10)
+                        .tint(Theme.cyan)
+                }
+
                 // Prompt Editor Height
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -1369,7 +1386,7 @@ struct LayoutSettingsSection: View {
                             .font(Theme.mono)
                             .foregroundColor(Theme.fg)
                     }
-                    Slider(value: $vm.promptEditorHeight, in: 120...450, step: 10)
+                    Slider(value: $vm.promptEditorHeight, in: 80...450, step: 10)
                         .tint(Theme.blue)
                 }
 
@@ -1411,7 +1428,8 @@ struct LayoutSettingsSection: View {
                         .foregroundColor(Theme.comment)
 
                     Button("Compact") {
-                        vm.promptEditorHeight = 180
+                        vm.templateLibraryHeight = 160
+                        vm.promptEditorHeight = 140
                         vm.lyricsEditorHeight = 100
                         vm.abcEditorHeight = 45
                     }
@@ -1419,7 +1437,8 @@ struct LayoutSettingsSection: View {
                     .controlSize(.small)
 
                     Button("Standard") {
-                        vm.promptEditorHeight = 240
+                        vm.templateLibraryHeight = 220
+                        vm.promptEditorHeight = 180
                         vm.lyricsEditorHeight = 140
                         vm.abcEditorHeight = 60
                     }
@@ -1427,7 +1446,8 @@ struct LayoutSettingsSection: View {
                     .controlSize(.small)
 
                     Button("Spacious") {
-                        vm.promptEditorHeight = 320
+                        vm.templateLibraryHeight = 320
+                        vm.promptEditorHeight = 260
                         vm.lyricsEditorHeight = 200
                         vm.abcEditorHeight = 90
                     }
@@ -1437,7 +1457,8 @@ struct LayoutSettingsSection: View {
                     Spacer()
 
                     Button("Reset Heights") {
-                        vm.promptEditorHeight = 240
+                        vm.templateLibraryHeight = 220
+                        vm.promptEditorHeight = 180
                         vm.lyricsEditorHeight = 140
                         vm.abcEditorHeight = 60
                     }

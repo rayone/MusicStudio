@@ -52,8 +52,17 @@ public struct ModelDefinition: Identifiable, Hashable {
     public let recommended: Bool
     /// The variant-specific weights file, if the repository holds multiple precisions.
     public let required_file: String?
+    /// Repository paths this variant needs (`dir/` for a folder); nil means the whole repository.
+    public let include: [String]?
 
     public var isAvailableLocally: Bool {
+        if let include {
+            let fm = FileManager.default
+            for path in include where path.hasSuffix("/") {
+                let folder = localPathURL.appendingPathComponent(String(path.dropLast()))
+                guard fm.fileExists(atPath: folder.appendingPathComponent("config.json").path) else { return false }
+            }
+        }
         let fm = FileManager.default
         let folder = localPathURL
         if let required_file {
@@ -94,7 +103,8 @@ public enum ModelCatalog {
                             subfolder: v.subfolder, weights_path: v.weights_path,
                             quantization: v.quantization, size_gb: v.size_gb,
                             recommended_min_ram_gb: v.recommended_min_ram_gb,
-                            recommended: v.recommended, required_file: v.required_file)
+                            recommended: v.recommended, required_file: v.required_file,
+                            include: v.include)
         }
     }
 

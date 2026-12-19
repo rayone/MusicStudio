@@ -326,7 +326,7 @@ public struct ConsoleView: View {
 
             // Console TextView
             ConsoleTextView(entries: vm.filteredLogEntries, filterVersion: filterVersion)
-                .frame(height: 180)
+                .frame(minHeight: 80, maxHeight: .infinity)
                 .background(Theme.bgDark)
                 .cornerRadius(6)
                 .overlay(

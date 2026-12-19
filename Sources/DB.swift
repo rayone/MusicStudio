@@ -52,7 +52,15 @@ public class DB {
         caption: String = "",
         moods: [String] = [],
         instruments: [String] = [],
-        tags: [String] = []
+        tags: [String] = [],
+        model_family: String? = nil,
+        model_id: String? = nil,
+        duration: Double? = nil,
+        model_params: String? = nil,
+        instrumental: Bool = false,
+        lyric_structure: String = "",
+        source: String = "User",
+        format: String? = nil
     ) -> Int {
         queue.sync {
             _saveTemplate(
@@ -70,11 +78,73 @@ public class DB {
                 caption: caption,
                 moods: moods,
                 instruments: instruments,
-                tags: tags
+                tags: tags,
+                model_family: model_family,
+                model_id: model_id,
+                duration: duration,
+                model_params: model_params,
+                instrumental: instrumental,
+                lyric_structure: lyric_structure,
+                source: source,
+                format: format
             )
         }
     }
-    public func deleteTemplate(id: Int) {
+    @discardableResult
+    public func updateTemplate(
+        id: Int,
+        title: String,
+        genre: String,
+        subgenre: String = "",
+        bpm: Int? = nil,
+        key: String? = nil,
+        scale: String? = nil,
+        vocal: String = "unknown",
+        time_signature: String = "4/4",
+        vocal_register: String? = nil,
+        language: String = "english",
+        pro_tip: String = "",
+        caption: String = "",
+        moods: [String] = [],
+        instruments: [String] = [],
+        tags: [String] = [],
+        model_family: String? = nil,
+        duration: Double? = nil,
+        model_params: String? = nil,
+        instrumental: Bool = false,
+        lyric_structure: String = ""
+    ) -> Bool {
+        queue.sync {
+            _updateTemplate(
+                id: id,
+                title: title,
+                genre: genre,
+                subgenre: subgenre,
+                bpm: bpm,
+                key: key,
+                scale: scale,
+                vocal: vocal,
+                time_signature: time_signature,
+                vocal_register: vocal_register,
+                language: language,
+                pro_tip: pro_tip,
+                caption: caption,
+                moods: moods,
+                instruments: instruments,
+                tags: tags,
+                model_family: model_family,
+                duration: duration,
+                model_params: model_params,
+                instrumental: instrumental,
+                lyric_structure: lyric_structure
+            )
+        }
+    }
+    public func setTemplateFavorite(id: Int, isFavorite: Bool) {
+        queue.sync { _setTemplateFavorite(id: id, isFavorite: isFavorite) }
+    }
+    @discardableResult
+    public func deleteTemplate(id: Int) -> Bool {
         queue.sync { _deleteTemplate(id: id) }
     }
     public func fetchKeywords() -> [Keyword] { queue.sync { _fetchKeywords() } }
@@ -85,6 +155,19 @@ public class DB {
     public func pendingJobCount() -> Int { queue.sync { _pendingJobCount() } }
     public func fetchQueueJobs() -> [QueueJobItem] { queue.sync { _fetchQueueJobs() } }
     public func fetchQueueJob(id: Int) -> QueueJobRecord? { queue.sync { _fetchQueueJob(id: id) } }
+
+    /// SQLite changes made by another connection since this connection last checked.
+    public func dataVersion() -> Int { queue.sync { _dataVersion() } }
+    private func _dataVersion() -> Int {
+        var version = 0
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA data_version", -1, &stmt, nil) == SQLITE_OK,
+           sqlite3_step(stmt) == SQLITE_ROW {
+            version = Int(sqlite3_column_int(stmt, 0))
+        }
+        sqlite3_finalize(stmt)
+        return version
+    }
     @discardableResult
     public func updateQueuedJob(id: Int, modelId: String, caption: String, lyrics: String,
                                 seed: Int, params: String) -> Bool {
@@ -173,9 +256,10 @@ public class DB {
     /// `position` is supplied by the caller so a batch can compute the base once and
     /// increment in Swift, avoiding a per-row MAX(position) subquery. Returns the new job id.
     public func enqueueJob(batchId: String, modelId: String, caption: String, lyrics: String,
-                           seed: Int, params: String, position: Int) -> Int {
+                           seed: Int, params: String, position: Int, promptId: Int? = nil) -> Int {
         queue.sync { _enqueueJob(batchId: batchId, modelId: modelId, caption: caption,
-                                 lyrics: lyrics, seed: seed, params: params, position: position) }
+                                 lyrics: lyrics, seed: seed, params: params, position: position,
+                                 promptId: promptId) }
     }
 
     /// Current base for the next queued job: MAX(position)+1 among queued jobs.
@@ -197,10 +281,10 @@ public class DB {
     }
 
     private func _enqueueJob(batchId: String, modelId: String, caption: String, lyrics: String,
-                             seed: Int, params: String, position: Int) -> Int {
+                             seed: Int, params: String, position: Int, promptId: Int? = nil) -> Int {
         let sql = """
-            INSERT INTO jobs (batch_id, model_id, caption, lyrics, seed, params, status, position, progress, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0.0, ?)
+            INSERT INTO jobs (batch_id, prompt_id, model_id, caption, lyrics, seed, params, status, position, progress, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0.0, ?)
         """
         var stmt: OpaquePointer?
         let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -209,13 +293,18 @@ public class DB {
             return -1
         }
         sqlite3_bind_text(stmt, 1, batchId, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, modelId, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 3, caption, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 4, lyrics, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int64(stmt, 5, Int64(seed))
-        sqlite3_bind_text(stmt, 6, params, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 7, Int32(position))
-        sqlite3_bind_double(stmt, 8, Date().timeIntervalSince1970)
+        if let pid = promptId, pid > 0 {
+            sqlite3_bind_int(stmt, 2, Int32(pid))
+        } else {
+            sqlite3_bind_null(stmt, 2)
+        }
+        sqlite3_bind_text(stmt, 3, modelId, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 4, caption, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 5, lyrics, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 6, Int64(seed))
+        sqlite3_bind_text(stmt, 7, params, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 8, Int32(position))
+        sqlite3_bind_double(stmt, 9, Date().timeIntervalSince1970)
         let rc = sqlite3_step(stmt)
         sqlite3_finalize(stmt)
         if rc != SQLITE_DONE {
@@ -298,6 +387,15 @@ public class DB {
         "embellishments": "Embellishments, Textures & Spatial FX"
     ]
 
+    private func _hasPromptColumn(_ name: String) -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('prompts') WHERE name=?", -1, &stmt, nil) == SQLITE_OK else { return false }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, name, -1, transient)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
     private func _fetchTemplates() -> [PromptTemplate] {
         func cText(_ s: OpaquePointer?, _ i: Int32) -> String {
             guard let p = sqlite3_column_text(s, i) else { return "" }
@@ -305,19 +403,28 @@ public class DB {
         }
         func cOptText(_ s: OpaquePointer?, _ i: Int32) -> String? {
             guard sqlite3_column_type(s, i) != SQLITE_NULL, let p = sqlite3_column_text(s, i) else { return nil }
-            return String(cString: p)
+            let val = String(cString: p)
+            return val.isEmpty ? nil : val
         }
 
-        // 1) All prompts, ordered by id.
+        let hasV19 = _hasPromptColumn("model_family")
+        let hasV21 = _hasPromptColumn("lyric_structure")
+        let v19Columns = hasV19
+            ? "model_family, model_id, generation_id, duration, model_params, COALESCE(instrumental, 0)"
+            : "NULL, NULL, NULL, NULL, NULL, 0"
+        let v21Columns = hasV21 ? "COALESCE(lyric_structure, '')" : "''"
+
+        // 1) All prompts, newest first.
         var results = [PromptTemplate]()
         var indexByPid = [Int: Int]()   // prompt id -> index in results
         let promptQuery = """
             SELECT id, title, genre, subgenre, source, format,
                    bpm, music_key, scale, vocal, pro_tip,
                    COALESCE(time_signature, '4/4'), vocal_register, mood_arc, core_palette, COALESCE(language, 'english'),
-                   COALESCE(is_user, 0)
+                   COALESCE(is_user, 0), COALESCE(is_favorite, 0), COALESCE(created_at, 0), COALESCE(updated_at, 0),
+                   \(v19Columns), \(v21Columns)
             FROM prompts
-            ORDER BY id ASC
+            ORDER BY COALESCE(created_at, 0) DESC, id DESC
         """
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, promptQuery, -1, &stmt, nil) == SQLITE_OK {
@@ -325,6 +432,8 @@ public class DB {
                 let pid = Int(sqlite3_column_int(stmt, 0))
                 let timeSig = sqlite3_column_type(stmt, 11) != SQLITE_NULL ? cText(stmt, 11) : "4/4"
                 let lang = sqlite3_column_type(stmt, 15) != SQLITE_NULL ? cText(stmt, 15) : "english"
+                let vocal = cText(stmt, 9)
+                let instrumentalFlag = sqlite3_column_int(stmt, 25) != 0 || vocal.lowercased() == "instrumental"
                 let pt = PromptTemplate(
                     id: String(pid),
                     title: cText(stmt, 1),
@@ -335,7 +444,7 @@ public class DB {
                     bpm: sqlite3_column_type(stmt, 6) != SQLITE_NULL ? Int(sqlite3_column_int(stmt, 6)) : nil,
                     key: cOptText(stmt, 7),
                     scale: cOptText(stmt, 8),
-                    vocal: cText(stmt, 9),
+                    vocal: vocal,
                     time_signature: timeSig,
                     vocal_register: cOptText(stmt, 12),
                     mood_arc: cOptText(stmt, 13),
@@ -349,7 +458,17 @@ public class DB {
                     key_elements: [],
                     variations: [],
                     pro_tip: cText(stmt, 10),
-                    is_user: sqlite3_column_int(stmt, 16) != 0
+                    is_user: sqlite3_column_int(stmt, 16) != 0,
+                    is_favorite: sqlite3_column_int(stmt, 17) != 0,
+                    created_at: sqlite3_column_double(stmt, 18),
+                    updated_at: sqlite3_column_double(stmt, 19),
+                    model_family: cOptText(stmt, 20),
+                    model_id: cOptText(stmt, 21),
+                    generation_id: sqlite3_column_type(stmt, 22) != SQLITE_NULL ? Int(sqlite3_column_int64(stmt, 22)) : nil,
+                    duration: sqlite3_column_type(stmt, 23) != SQLITE_NULL ? sqlite3_column_double(stmt, 23) : nil,
+                    model_params: cOptText(stmt, 24),
+                    instrumental: instrumentalFlag,
+                    lyric_structure: cText(stmt, 26)
                 )
                 indexByPid[pid] = results.count
                 results.append(pt)
@@ -767,18 +886,23 @@ public class DB {
                 var fmt = "mp3"
                 var lora: MusicLoRAUse?
                 var timeWishSeconds: Double?
+                var paramTitle: String?
                 if let d = paramsJson.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     dur = obj["duration"] as? Double ?? 40.0
                     timeWishSeconds = (obj["options"] as? [String: Any])?["time_wish_sec"] as? Double
                     steps = obj["steps"] as? Int ?? 30
                     fmt = obj["format"] as? String ?? "mp3"
+                    paramTitle = (obj["title"] as? String) ?? (obj["songwriter_title"] as? String)
                     if let value = obj["lora"], let data = try? JSONSerialization.data(withJSONObject: value) {
                         lora = try? JSONDecoder().decode(MusicLoRAUse.self, from: data)
                     }
                 }
 
-                let title = cap.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? "Queued Song"
+                let captionLine = cap.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first
+                let title = [paramTitle, captionLine]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? "Queued Song"
 
                 jobs.append(QueueJobItem(
                     id: jid,
@@ -886,6 +1010,57 @@ public class DB {
         return results
     }
 
+    private func _linkKeywords(promptId: Int, moods: [String], instruments: [String], tags: [String]) {
+        let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let kwItems: [(String, String)] = moods.map { ($0, "mood") } +
+                                          instruments.map { ($0, "instrument") } +
+                                          tags.map { ($0, "tag") }
+        var seen = Set<String>()
+        for (rawTerm, kind) in kwItems {
+            let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !term.isEmpty, seen.insert(term).inserted else { continue }
+
+            var kwInsStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO keywords (term, kind, uses) VALUES (?, ?, 0)", -1, &kwInsStmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(kwInsStmt, 1, term, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(kwInsStmt, 2, kind, -1, SQLITE_TRANSIENT)
+                sqlite3_step(kwInsStmt)
+            }
+            sqlite3_finalize(kwInsStmt)
+
+            var kwIdStmt: OpaquePointer?
+            var kwId = 0
+            if sqlite3_prepare_v2(db, "SELECT id FROM keywords WHERE term = ?", -1, &kwIdStmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(kwIdStmt, 1, term, -1, SQLITE_TRANSIENT)
+                if sqlite3_step(kwIdStmt) == SQLITE_ROW {
+                    kwId = Int(sqlite3_column_int(kwIdStmt, 0))
+                }
+            }
+            sqlite3_finalize(kwIdStmt)
+
+            if kwId > 0 {
+                var linkStmt: OpaquePointer?
+                var linked = false
+                if sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO prompt_keywords (prompt_id, keyword_id) VALUES (?, ?)", -1, &linkStmt, nil) == SQLITE_OK {
+                    sqlite3_bind_int(linkStmt, 1, Int32(promptId))
+                    sqlite3_bind_int(linkStmt, 2, Int32(kwId))
+                    if sqlite3_step(linkStmt) == SQLITE_DONE {
+                        linked = sqlite3_changes(db) > 0
+                    }
+                }
+                sqlite3_finalize(linkStmt)
+                if linked {
+                    var incStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, "UPDATE keywords SET uses = uses + 1 WHERE id = ?", -1, &incStmt, nil) == SQLITE_OK {
+                        sqlite3_bind_int(incStmt, 1, Int32(kwId))
+                        sqlite3_step(incStmt)
+                    }
+                    sqlite3_finalize(incStmt)
+                }
+            }
+        }
+    }
+
     private func _saveTemplate(
         title: String,
         genre: String,
@@ -901,149 +1076,313 @@ public class DB {
         caption: String,
         moods: [String],
         instruments: [String],
-        tags: [String]
+        tags: [String],
+        model_family: String?,
+        model_id: String?,
+        duration: Double?,
+        model_params: String?,
+        instrumental: Bool,
+        lyric_structure: String,
+        source: String,
+        format: String?
     ) -> Int {
+        let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let now = Date().timeIntervalSince1970
         let cleanTitle = title.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "_")
-        let slug = "user_\(cleanTitle.isEmpty ? "preset" : cleanTitle)_\(Int(now))"
+        let slug = "user_\(cleanTitle.isEmpty ? "preset" : cleanTitle)_\(Int(now))_\(Int.random(in: 100...999))"
+        let hasV19 = _hasPromptColumn("model_family")
+        let hasV21 = _hasPromptColumn("lyric_structure")
+        let cleanFamily = model_family?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveFamily = (cleanFamily?.isEmpty == false) ? cleanFamily : nil
+        let resolvedFormat = format ?? {
+            if caption.contains("Global Metadata") || caption.contains("Basic Attributes:") { return "structured" }
+            if effectiveFamily == "yue2" { return "tagline" }
+            if effectiveFamily == "acemusic" { return "prose" }
+            return effectiveFamily == nil ? "universal" : "adapted"
+        }()
+        let resolvedVocal = instrumental ? "instrumental" : vocal
+        let resolvedTS = time_signature.isEmpty ? "4/4" : time_signature
+        let resolvedLang = instrumental ? "instrumental" : (language.isEmpty ? "english" : language)
 
-        let ins = """
-            INSERT INTO prompts (
-                slug, title, genre, subgenre, source, format, bpm, music_key, scale, vocal, pro_tip,
-                is_user, is_favorite, created_at, updated_at, time_signature, vocal_register, mood_arc, core_palette, language
-            ) VALUES (?, ?, ?, ?, 'User', 'adapted', ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL, NULL, ?)
-        """
+        let ins: String
+        if hasV19 && hasV21 {
+            ins = """
+                INSERT INTO prompts (
+                    slug, title, genre, subgenre, source, format, bpm, music_key, scale, vocal, pro_tip,
+                    is_user, is_favorite, created_at, updated_at, time_signature, vocal_register,
+                    mood_arc, core_palette, language, model_family, model_id, duration, model_params, instrumental, lyric_structure
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)
+            """
+        } else if hasV19 {
+            ins = """
+                INSERT INTO prompts (
+                    slug, title, genre, subgenre, source, format, bpm, music_key, scale, vocal, pro_tip,
+                    is_user, is_favorite, created_at, updated_at, time_signature, vocal_register,
+                    mood_arc, core_palette, language, model_family, model_id, duration, model_params, instrumental
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)
+            """
+        } else {
+            ins = """
+                INSERT INTO prompts (
+                    slug, title, genre, subgenre, source, format, bpm, music_key, scale, vocal, pro_tip,
+                    is_user, is_favorite, created_at, updated_at, time_signature, vocal_register, mood_arc, core_palette, language
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL, NULL, ?)
+            """
+        }
 
         var stmt: OpaquePointer?
         var newId = 0
         if sqlite3_prepare_v2(db, ins, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (slug as NSString).utf8String, -1, nil)
-            sqlite3_bind_text(stmt, 2, (title as NSString).utf8String, -1, nil)
-            sqlite3_bind_text(stmt, 3, (genre as NSString).utf8String, -1, nil)
-            sqlite3_bind_text(stmt, 4, (subgenre as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(stmt, 1, slug, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, genre, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 4, subgenre, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 5, source, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 6, resolvedFormat, -1, SQLITE_TRANSIENT)
 
-            if let bpm = bpm {
-                sqlite3_bind_int(stmt, 5, Int32(bpm))
-            } else {
-                sqlite3_bind_null(stmt, 5)
+            if let bpm = bpm { sqlite3_bind_int(stmt, 7, Int32(bpm)) }
+            else { sqlite3_bind_null(stmt, 7) }
+
+            if let key = key, !key.isEmpty { sqlite3_bind_text(stmt, 8, key, -1, SQLITE_TRANSIENT) }
+            else { sqlite3_bind_null(stmt, 8) }
+
+            if let scale = scale, !scale.isEmpty { sqlite3_bind_text(stmt, 9, scale, -1, SQLITE_TRANSIENT) }
+            else { sqlite3_bind_null(stmt, 9) }
+
+            sqlite3_bind_text(stmt, 10, resolvedVocal, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 11, pro_tip, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 12, now)
+            sqlite3_bind_double(stmt, 13, now)
+            sqlite3_bind_text(stmt, 14, resolvedTS, -1, SQLITE_TRANSIENT)
+
+            if let vr = vocal_register, !vr.isEmpty { sqlite3_bind_text(stmt, 15, vr, -1, SQLITE_TRANSIENT) }
+            else { sqlite3_bind_null(stmt, 15) }
+
+            sqlite3_bind_text(stmt, 16, resolvedLang, -1, SQLITE_TRANSIENT)
+
+            if hasV19 {
+                if let fam = effectiveFamily { sqlite3_bind_text(stmt, 17, fam, -1, SQLITE_TRANSIENT) }
+                else { sqlite3_bind_null(stmt, 17) }
+
+                if let mid = model_id, !mid.isEmpty { sqlite3_bind_text(stmt, 18, mid, -1, SQLITE_TRANSIENT) }
+                else { sqlite3_bind_null(stmt, 18) }
+
+                if let dur = duration, dur > 0 { sqlite3_bind_double(stmt, 19, dur) }
+                else { sqlite3_bind_null(stmt, 19) }
+
+                if let mp = model_params, !mp.isEmpty { sqlite3_bind_text(stmt, 20, mp, -1, SQLITE_TRANSIENT) }
+                else { sqlite3_bind_null(stmt, 20) }
+
+                sqlite3_bind_int(stmt, 21, instrumental ? 1 : 0)
+                if hasV21 {
+                    sqlite3_bind_text(stmt, 22, lyric_structure, -1, SQLITE_TRANSIENT)
+                }
             }
-
-            if let key = key, !key.isEmpty {
-                sqlite3_bind_text(stmt, 6, (key as NSString).utf8String, -1, nil)
-            } else {
-                sqlite3_bind_null(stmt, 6)
-            }
-
-            if let scale = scale, !scale.isEmpty {
-                sqlite3_bind_text(stmt, 7, (scale as NSString).utf8String, -1, nil)
-            } else {
-                sqlite3_bind_null(stmt, 7)
-            }
-
-            sqlite3_bind_text(stmt, 8, (vocal as NSString).utf8String, -1, nil)
-            sqlite3_bind_text(stmt, 9, (pro_tip as NSString).utf8String, -1, nil)
-            sqlite3_bind_double(stmt, 10, now)
-            sqlite3_bind_double(stmt, 11, now)
-            sqlite3_bind_text(stmt, 12, (time_signature.isEmpty ? "4/4" : time_signature as NSString).utf8String, -1, nil)
-
-            if let vr = vocal_register, !vr.isEmpty {
-                sqlite3_bind_text(stmt, 13, (vr as NSString).utf8String, -1, nil)
-            } else {
-                sqlite3_bind_null(stmt, 13)
-            }
-
-            sqlite3_bind_text(stmt, 14, (language.isEmpty ? "english" : language as NSString).utf8String, -1, nil)
 
             if sqlite3_step(stmt) == SQLITE_DONE {
                 newId = Int(sqlite3_last_insert_rowid(db))
+            } else {
+                logDb(.error, "Failed to insert template '\(title)'", String(cString: sqlite3_errmsg(db)))
             }
         }
         sqlite3_finalize(stmt)
 
-        guard newId > 0 else {
-            logDb(.error, "Failed to insert template '\(title)'")
-            return 0
-        }
+        guard newId > 0 else { return 0 }
 
         var segStmt: OpaquePointer?
         let segIns = "INSERT INTO prompt_segments (prompt_id, section, field, ordinal, content, enabled) VALUES (?, 'raw', 'flat', 0, ?, 1)"
         if sqlite3_prepare_v2(db, segIns, -1, &segStmt, nil) == SQLITE_OK {
             sqlite3_bind_int(segStmt, 1, Int32(newId))
-            sqlite3_bind_text(segStmt, 2, (caption as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(segStmt, 2, caption, -1, SQLITE_TRANSIENT)
             sqlite3_step(segStmt)
         }
         sqlite3_finalize(segStmt)
 
-        let kwItems: [(String, String)] = moods.map { ($0, "mood") } +
-                                          instruments.map { ($0, "instrument") } +
-                                          tags.map { ($0, "tag") }
-
-        for (rawTerm, kind) in kwItems {
-            let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !term.isEmpty else { continue }
-
-            var kwInsStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO keywords (term, kind, uses) VALUES (?, ?, 1)", -1, &kwInsStmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(kwInsStmt, 1, (term as NSString).utf8String, -1, nil)
-                sqlite3_bind_text(kwInsStmt, 2, (kind as NSString).utf8String, -1, nil)
-                sqlite3_step(kwInsStmt)
-            }
-            sqlite3_finalize(kwInsStmt)
-
-            var kwIdStmt: OpaquePointer?
-            var kwId = 0
-            if sqlite3_prepare_v2(db, "SELECT id FROM keywords WHERE term = ?", -1, &kwIdStmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(kwIdStmt, 1, (term as NSString).utf8String, -1, nil)
-                if sqlite3_step(kwIdStmt) == SQLITE_ROW {
-                    kwId = Int(sqlite3_column_int(kwIdStmt, 0))
-                }
-            }
-            sqlite3_finalize(kwIdStmt)
-
-            if kwId > 0 {
-                var linkStmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO prompt_keywords (prompt_id, keyword_id) VALUES (?, ?)", -1, &linkStmt, nil) == SQLITE_OK {
-                    sqlite3_bind_int(linkStmt, 1, Int32(newId))
-                    sqlite3_bind_int(linkStmt, 2, Int32(kwId))
-                    sqlite3_step(linkStmt)
-                }
-                sqlite3_finalize(linkStmt)
-            }
-        }
-
-        logDb(.info, "Saved prompt template #\(newId)", "slug=\(slug) title=\(title)")
+        _linkKeywords(promptId: newId, moods: moods, instruments: instruments, tags: tags)
+        logDb(.info, "Saved prompt template #\(newId)", "slug=\(slug) title=\(title) family=\(effectiveFamily ?? "universal")")
         return newId
     }
 
-    private func _deleteTemplate(id: Int) {
-        var stmt1: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM prompt_segments WHERE prompt_id = ?", -1, &stmt1, nil) == SQLITE_OK {
-            sqlite3_bind_int(stmt1, 1, Int32(id))
-            sqlite3_step(stmt1)
-        }
-        sqlite3_finalize(stmt1)
+    private func _updateTemplate(
+        id: Int,
+        title: String,
+        genre: String,
+        subgenre: String,
+        bpm: Int?,
+        key: String?,
+        scale: String?,
+        vocal: String,
+        time_signature: String,
+        vocal_register: String?,
+        language: String,
+        pro_tip: String,
+        caption: String,
+        moods: [String],
+        instruments: [String],
+        tags: [String],
+        model_family: String?,
+        duration: Double?,
+        model_params: String?,
+        instrumental: Bool,
+        lyric_structure: String
+    ) -> Bool {
+        let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let now = Date().timeIntervalSince1970
+        let hasV19 = _hasPromptColumn("model_family")
+        let hasV21 = _hasPromptColumn("lyric_structure")
+        let cleanFamily = model_family?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveFamily = (cleanFamily?.isEmpty == false) ? cleanFamily : nil
+        let resolvedVocal = instrumental ? "instrumental" : vocal
+        let resolvedTS = time_signature.isEmpty ? "4/4" : time_signature
+        let resolvedLang = instrumental ? "instrumental" : (language.isEmpty ? "english" : language)
 
-        var stmt2: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM prompt_keywords WHERE prompt_id = ?", -1, &stmt2, nil) == SQLITE_OK {
-            sqlite3_bind_int(stmt2, 1, Int32(id))
-            sqlite3_step(stmt2)
+        let sql: String
+        if hasV19 && hasV21 {
+            sql = """
+                UPDATE prompts
+                SET title = ?, genre = ?, subgenre = ?, bpm = ?, music_key = ?, scale = ?,
+                    vocal = ?, pro_tip = ?, updated_at = ?, time_signature = ?, vocal_register = ?,
+                    language = ?, model_family = ?, duration = ?, model_params = ?, instrumental = ?,
+                    lyric_structure = ?
+                WHERE id = ?
+            """
+        } else if hasV19 {
+            sql = """
+                UPDATE prompts
+                SET title = ?, genre = ?, subgenre = ?, bpm = ?, music_key = ?, scale = ?,
+                    vocal = ?, pro_tip = ?, updated_at = ?, time_signature = ?, vocal_register = ?,
+                    language = ?, model_family = ?, duration = ?, model_params = ?, instrumental = ?
+                WHERE id = ?
+            """
+        } else {
+            sql = """
+                UPDATE prompts
+                SET title = ?, genre = ?, subgenre = ?, bpm = ?, music_key = ?, scale = ?,
+                    vocal = ?, pro_tip = ?, updated_at = ?, time_signature = ?, vocal_register = ?,
+                    language = ?
+                WHERE id = ?
+            """
         }
-        sqlite3_finalize(stmt2)
 
-        var stmt3: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM prompt_lyrics WHERE prompt_id = ?", -1, &stmt3, nil) == SQLITE_OK {
-            sqlite3_bind_int(stmt3, 1, Int32(id))
-            sqlite3_step(stmt3)
+        var stmt: OpaquePointer?
+        var ok = false
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, genre, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, subgenre, -1, SQLITE_TRANSIENT)
+            if let bpm = bpm { sqlite3_bind_int(stmt, 4, Int32(bpm)) } else { sqlite3_bind_null(stmt, 4) }
+            if let key = key, !key.isEmpty { sqlite3_bind_text(stmt, 5, key, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 5) }
+            if let scale = scale, !scale.isEmpty { sqlite3_bind_text(stmt, 6, scale, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 6) }
+            sqlite3_bind_text(stmt, 7, resolvedVocal, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 8, pro_tip, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 9, now)
+            sqlite3_bind_text(stmt, 10, resolvedTS, -1, SQLITE_TRANSIENT)
+            if let vr = vocal_register, !vr.isEmpty { sqlite3_bind_text(stmt, 11, vr, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 11) }
+            sqlite3_bind_text(stmt, 12, resolvedLang, -1, SQLITE_TRANSIENT)
+            if hasV19 && hasV21 {
+                if let fam = effectiveFamily { sqlite3_bind_text(stmt, 13, fam, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 13) }
+                if let dur = duration, dur > 0 { sqlite3_bind_double(stmt, 14, dur) } else { sqlite3_bind_null(stmt, 14) }
+                if let mp = model_params, !mp.isEmpty { sqlite3_bind_text(stmt, 15, mp, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 15) }
+                sqlite3_bind_int(stmt, 16, instrumental ? 1 : 0)
+                sqlite3_bind_text(stmt, 17, lyric_structure, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 18, Int32(id))
+            } else if hasV19 {
+                if let fam = effectiveFamily { sqlite3_bind_text(stmt, 13, fam, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 13) }
+                if let dur = duration, dur > 0 { sqlite3_bind_double(stmt, 14, dur) } else { sqlite3_bind_null(stmt, 14) }
+                if let mp = model_params, !mp.isEmpty { sqlite3_bind_text(stmt, 15, mp, -1, SQLITE_TRANSIENT) } else { sqlite3_bind_null(stmt, 15) }
+                sqlite3_bind_int(stmt, 16, instrumental ? 1 : 0)
+                sqlite3_bind_int(stmt, 17, Int32(id))
+            } else {
+                sqlite3_bind_int(stmt, 13, Int32(id))
+            }
+            ok = sqlite3_step(stmt) == SQLITE_DONE
         }
-        sqlite3_finalize(stmt3)
+        sqlite3_finalize(stmt)
+        guard ok else { return false }
 
-        var stmt4: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM prompts WHERE id = ?", -1, &stmt4, nil) == SQLITE_OK {
-            sqlite3_bind_int(stmt4, 1, Int32(id))
-            sqlite3_step(stmt4)
+        // Replace segments with the updated flat caption so structured & raw edits stay in sync.
+        var delSeg: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM prompt_segments WHERE prompt_id = ?", -1, &delSeg, nil) == SQLITE_OK {
+            sqlite3_bind_int(delSeg, 1, Int32(id))
+            sqlite3_step(delSeg)
         }
-        sqlite3_finalize(stmt4)
+        sqlite3_finalize(delSeg)
 
-        logDb(.info, "Deleted prompt template #\(id)", "id=\(id)")
+        var insSeg: OpaquePointer?
+        if sqlite3_prepare_v2(db, "INSERT INTO prompt_segments (prompt_id, section, field, ordinal, content, enabled) VALUES (?, 'raw', 'flat', 0, ?, 1)", -1, &insSeg, nil) == SQLITE_OK {
+            sqlite3_bind_int(insSeg, 1, Int32(id))
+            sqlite3_bind_text(insSeg, 2, caption, -1, SQLITE_TRANSIENT)
+            sqlite3_step(insSeg)
+        }
+        sqlite3_finalize(insSeg)
+
+        // Replace keyword links cleanly
+        var delKw: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM prompt_keywords WHERE prompt_id = ?", -1, &delKw, nil) == SQLITE_OK {
+            sqlite3_bind_int(delKw, 1, Int32(id))
+            sqlite3_step(delKw)
+        }
+        sqlite3_finalize(delKw)
+        _linkKeywords(promptId: id, moods: moods, instruments: instruments, tags: tags)
+
+        logDb(.info, "Updated prompt template #\(id)", "title=\(title)")
+        return true
+    }
+
+    private func _setTemplateFavorite(id: Int, isFavorite: Bool) {
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "UPDATE prompts SET is_favorite = ? WHERE id = ?", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_int(stmt, 1, isFavorite ? 1 : 0)
+            sqlite3_bind_int(stmt, 2, Int32(id))
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+    }
+
+    private func _deleteTemplate(id: Int) -> Bool {
+        sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil)
+
+        func runDelete(_ sql: String) -> Int32 {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                // Ignore missing optional tables (e.g. prompt_lyrics in older schemas)
+                return SQLITE_OK
+            }
+            sqlite3_bind_int(stmt, 1, Int32(id))
+            let rc = sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+            return rc
+        }
+
+        // Clear any foreign-key references in older schemas that may lack ON DELETE SET NULL.
+        _ = runDelete("UPDATE jobs SET prompt_id = NULL WHERE prompt_id = ?")
+        _ = runDelete("UPDATE generations SET prompt_id = NULL WHERE prompt_id = ?")
+        _ = runDelete("DELETE FROM prompt_segments WHERE prompt_id = ?")
+        _ = runDelete("DELETE FROM prompt_keywords WHERE prompt_id = ?")
+        _ = runDelete("DELETE FROM prompt_lyrics WHERE prompt_id = ?")
+
+        var stmt: OpaquePointer?
+        var deleted = false
+        if sqlite3_prepare_v2(db, "DELETE FROM prompts WHERE id = ?", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_int(stmt, 1, Int32(id))
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE {
+                deleted = sqlite3_changes(db) > 0
+            } else {
+                logDb(.error, "Failed to delete prompt template #\(id)", String(cString: sqlite3_errmsg(db)))
+            }
+        } else {
+            logDb(.error, "Failed to prepare delete for prompt template #\(id)", String(cString: sqlite3_errmsg(db)))
+        }
+        sqlite3_finalize(stmt)
+
+        if deleted {
+            sqlite3_exec(db, "UPDATE keywords SET uses = (SELECT COUNT(*) FROM prompt_keywords pk WHERE pk.keyword_id = keywords.id);", nil, nil, nil)
+            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+            logDb(.info, "Deleted prompt template #\(id)", "id=\(id)")
+        } else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+        }
+        return deleted
     }
 }

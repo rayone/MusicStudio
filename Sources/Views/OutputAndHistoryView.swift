@@ -268,8 +268,6 @@ public struct AudioPlayerBarView: View {
 
 public struct OutputAndHistoryView: View {
     @ObservedObject var vm: StudioViewModel
-    @State private var itemToDelete: GenerationHistoryItem? = nil
-    @State private var showDeleteConfirm: Bool = false
     @State private var selectedSongBench: SongBenchEvaluation? = nil
 
     public init(vm: StudioViewModel) {
@@ -292,6 +290,20 @@ public struct OutputAndHistoryView: View {
                 Text("\(vm.history.count) tracks")
                     .font(Theme.small)
                     .foregroundColor(Theme.comment)
+
+                Menu {
+                    Button("Delete tracks shorter than 90 seconds", role: .destructive) {
+                        let shortTracks = DB.shared.fetchGenerations(limit: -1).filter {
+                            guard let duration = $0.audio_duration else { return false }
+                            return duration > 0 && duration < 90
+                        }
+                        for track in shortTracks { vm.deleteGeneration(track) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel("History actions")
 
                 Button(action: {
                     let outDir = UserDefaults.standard.string(forKey: "outputDirectory") ?? SetupManager.defaultOutputDirectory.path
@@ -324,18 +336,6 @@ public struct OutputAndHistoryView: View {
         .background(Theme.bgFloat)
         .cornerRadius(8)
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
-        .alert(isPresented: $showDeleteConfirm) {
-            Alert(
-                title: Text("Delete Track"),
-                message: Text("Are you sure you want to permanently delete this rendered song?"),
-                primaryButton: .destructive(Text("Delete")) {
-                    if let it = itemToDelete {
-                        vm.deleteGeneration(it)
-                    }
-                },
-                secondaryButton: .cancel()
-            )
-        }
     }
 
     // Keep header and row widths identical; only Title grows with the available space.
@@ -522,8 +522,7 @@ public struct OutputAndHistoryView: View {
             .accessibilityLabel("Reveal file")
 
             Button {
-                itemToDelete = item
-                showDeleteConfirm = true
+                vm.deleteGeneration(item)
             } label: {
                 Image(systemName: "trash")
                     .foregroundColor(Theme.red)

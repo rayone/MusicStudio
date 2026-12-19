@@ -55,16 +55,20 @@ public struct ContentView: View {
             }
 
             HSplitView {
-                // Left Column: Presets Library & Parameters (Fills window height)
-                VStack(alignment: .leading, spacing: 10) {
-                    StyleLibraryView(vm: vm)
-                    ParameterView(vm: vm)
+                // Left Column: Templates Library, Prompt Editor & Parameters (scrollable so
+                // resizing panes or opening Advanced controls never locks the window height).
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        StyleLibraryView(vm: vm)
+                        ParameterView(vm: vm)
+                    }
+                    .padding(12)
                 }
-                .padding(12)
-                .frame(minWidth: 440, idealWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 380, idealWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
 
                 // Right Column: Lyrics, ABC Score (YuE2 symbolic planning & cover workflow), Media Player
                 VStack(alignment: .leading, spacing: 8) {
+                    SongTitleView(vm: vm)
                     LyricsEditorView(vm: vm)
                     if vm.showsAbcEditor {
                         AbcEditorView(vm: vm)
@@ -75,7 +79,7 @@ public struct ContentView: View {
                         .frame(maxHeight: .infinity)
                 }
                 .padding(12)
-                .frame(minWidth: 400, idealWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 380, idealWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }

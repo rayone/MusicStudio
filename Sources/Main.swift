@@ -60,6 +60,11 @@ struct MusicStudioApp: App {
                 }
                 .keyboardShortcut("2", modifiers: .command)
 
+                Button("Browse Style & Template Library…") {
+                    vm.showTemplateBrowser = true
+                }
+                .keyboardShortcut("l", modifiers: .command)
+
                 Divider()
 
                 Button(vm.showConsole ? "Hide Console" : "Show Console") {

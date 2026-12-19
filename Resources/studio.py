@@ -55,8 +55,16 @@ from output_naming import (
     resolve_generation_title,
 )
 from genre_tags import catalog_spellings, genre_from_caption, id3_genres
-from engine_runner import bundled_engines, engine_problem, run_engine, run_engine_plan
+from engine_runner import EngineSession, bundled_engines, engine_problem, run_engine, run_engine_plan
+from plugin_client import (
+    default_plugins_dir,
+    discover_plugins,
+    has_embedded_cover,
+    resolve_plugin_selection,
+    run_plugin_batch,
+)
 from user_rating import validate_score, write_rating
+from template_catalog import migrate_prompts_v19, migrate_prompts_v21, save_generation_template
 import music_loras
 
 # Paths & Directories
@@ -68,6 +76,8 @@ MODELS_DIR = Path(os.environ.get("MUSICSTUDIO_MODELS_DIR", DEFAULT_HOME / "model
 ENGINES_DIR = Path(os.environ.get("MUSICSTUDIO_ENGINES_DIR", DEFAULT_HOME / "engines")).resolve()
 # Music engines ship as source here and are installed by setup into ENGINES_DIR/<id>/<version>.
 ENGINE_BUNDLE_DIR = STUDIO_DIR / "engines"
+PLUGINS_DIR = default_plugins_dir(DEFAULT_HOME)
+PLUGIN_BUNDLE_DIR = STUDIO_DIR / "plugins"
 
 EMBEDDINGS_FILE = DEFAULT_HOME / "embeddings.npy"
 if not EMBEDDINGS_FILE.exists():
@@ -94,7 +104,7 @@ EMBEDDING_MODEL_ID = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"
 #    leaving a half-migrated database.
 # ===========================================================================
 
-CURRENT_SCHEMA_VERSION = 18
+CURRENT_SCHEMA_VERSION = 21
 BACKUPS_DIR = DEFAULT_HOME / "backups"
 
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
@@ -206,6 +216,29 @@ def build_fts_index(con: sqlite3.Connection) -> None:
         ) kw ON kw.pid = p.id
     """)
     con.executescript(FTS_SYNC_TRIGGERS_SQL)
+
+@register_migration(20)
+def migration_v20_to_v21(con: sqlite3.Connection) -> None:
+    """Add reusable lyric segment blueprints (`lyric_structure`) to templates and rename
+    auto-saved Generated templates from song titles to descriptive music styles / genres."""
+    migrate_prompts_v21(con)
+    build_fts_index(con)
+
+
+@register_migration(19)
+def migration_v19_to_v20(con: sqlite3.Connection) -> None:
+    """Mark built-in Curated starter templates with created_at=0 so real generated
+    and user-saved templates always appear newest first without fake relative dates."""
+    con.execute("UPDATE prompts SET created_at = 0, updated_at = 0 WHERE source = 'Curated' AND COALESCE(is_user, 0) = 0")
+
+
+@register_migration(18)
+def migration_v18_to_v19(con: sqlite3.Connection) -> None:
+    """Upgrade the Style & Preset Library to v19: model-aware templates, curated starter
+    catalog (replacing mass-generated boilerplate), and backfilled generated-song templates."""
+    migrate_prompts_v19(con)
+    build_fts_index(con)
+
 
 @register_migration(17)
 def migration_v17_to_v18(con: sqlite3.Connection) -> None:
@@ -1221,7 +1254,7 @@ def render_for_model(con: sqlite3.Connection, prompt_id: int, model_id: str) -> 
             # 1. Language
             lang = (p["language"] or "").strip().lower()
             if lang and lang != "instrumental" and lang != "english":
-                bits.append(lang.capitalized())
+                bits.append(lang.capitalize())
             elif lang == "english":
                 bits.append("English")
 
@@ -2250,6 +2283,7 @@ def _generate_one(
     prompt_id: int | None = None, job_id: int | None = None,
     index: int = 1, total: int = 1, title: str | None = None,
     genre: str | None = None, subgenre: str | None = None,
+    engine_session: EngineSession | None = None,
 ) -> dict:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -2307,6 +2341,7 @@ def _generate_one(
     reply = run_engine(
         family=family, label=label, job_id=job_id, emit=emit,
         engines_dir=ENGINES_DIR, bundle_dir=ENGINE_BUNDLE_DIR,
+        session=engine_session,
         params={"caption": caption, "lyrics": lyrics_in, "instrumental": instrumental,
                 "seed": int(seed), "preset": "default", "options": options,
                 "max_duration_sec": float(duration), "model_dir": str(model_path),
@@ -2392,7 +2427,7 @@ def _generate_one(
         "model": model_id or model_path, "seed": seed, "steps": steps,
         "guidance": guidance, "duration": duration,
         "cot": cot if "cot" in controls else "",
-        "style": engine_style if _engine_block(manifest).get("prompt_format") == "tagline" else "",
+        "style": engine_style if _engine_block(manifest).get("prompt_format") in ("tagline", "prose") else "",
         "abc_score": _read_text(sidecar_path),
         "take_number": take_number,
         "vocal": (prow["vocal"] if prow else ""),
@@ -2473,8 +2508,66 @@ def _generate_one(
             "UPDATE jobs SET status='done', progress=1.0, output_file=?, finished_at=? WHERE id=?",
             (final_output, time.time(), job_id),
         )
+
+    # Auto-save every generated song's prompt and metadata as a reusable template.
+    plan_meta = used.get("plan") if isinstance(used.get("plan"), dict) else {}
+    saved_model_params: dict[str, Any] = {}
+    if steps is not None:
+        saved_model_params["steps"] = steps
+    if guidance is not None:
+        saved_model_params["guidance"] = guidance
+    if cot and "cot" in controls:
+        saved_model_params["cot"] = cot
+    for opt_k, opt_v in options.items():
+        if opt_k not in ("steps", "guidance", "cot", "abc", "precision") and opt_v not in (None, "", "auto"):
+            saved_model_params[opt_k] = opt_v
+
+    plan_keyscale = str(plan_meta.get("keyscale") or options.get("keyscale") or "")
+    tpl_key = analysis.get("key") or target_key or None
+    tpl_scale = analysis.get("scale") or target_scale or None
+    if not tpl_key and plan_keyscale and plan_keyscale.lower() != "auto":
+        ks_parts = plan_keyscale.split()
+        if ks_parts:
+            tpl_key = ks_parts[0]
+        if len(ks_parts) > 1:
+            tpl_scale = ks_parts[1]
+    tpl_bpm = final_bpm or plan_meta.get("bpm") or (options.get("bpm") if options.get("bpm") else None)
+    tpl_ts = plan_meta.get("timesignature") or options.get("timesignature") or (prow["time_signature"] if prow else None)
+    sw_moods = [m.strip() for m in str(sw_meta.get("moods") or "").split(",") if m.strip()]
+    saved_template_id = None
+    try:
+        saved_template_id = save_generation_template(
+            con,
+            generation_id=gen_id,
+            title=song_title,
+            caption=caption,
+            lyrics=lyrics,
+            model_id=model_id or model_path,
+            model_family=family,
+            genre=req_genre,
+            subgenre=req_subgenre,
+            bpm=tpl_bpm,
+            music_key=tpl_key,
+            scale=tpl_scale,
+            time_signature=tpl_ts,
+            vocal="instrumental" if instrumental else (prow["vocal"] if prow else None),
+            language=plan_meta.get("vocal_language") or None,
+            instrumental=instrumental,
+            duration=audio_duration or duration,
+            model_params=saved_model_params,
+            moods=sw_moods,
+            created_at=t_start,
+        )
+    except Exception as tpl_err:
+        emit("log", component="template", level="warn",
+             message=f"Could not auto-save generated song template: {tpl_err}")
+
     con.commit()
     emit("log", component="db", level="info", message=f"Generation #{gen_id} recorded in database", detail=f"id={gen_id} format={target_format} size_mb={size_mb:.2f} elapsed={elapsed:.1f}s")
+    if saved_template_id:
+        emit("log", component="template", level="info",
+             message=f"Saved prompt template #{saved_template_id} from '{song_title}'",
+             detail=f"template_id={saved_template_id} family={family}")
     item = {
         "id": str(gen_id),
         "title": song_title,
@@ -3005,10 +3098,195 @@ def cmd_loras(args: argparse.Namespace) -> int:
         return 1
 
 
+def _songwriter_env() -> tuple[str | None, str | None]:
+    url = os.environ.get("SONGWRITER_API_URL", "").strip().rstrip("/")
+    token = os.environ.get("SONGWRITER_API_TOKEN", "").strip()
+    return (url or None), (token or None)
+
+
+def cmd_plugins(args: argparse.Namespace) -> int:
+    if args.plugins_command == "list":
+        plugins = discover_plugins(PLUGINS_DIR, PLUGIN_BUNDLE_DIR)
+        print(json.dumps(plugins, indent=2))
+        return 0
+    return 1
+
+
+def cmd_post_process(args: argparse.Namespace) -> int:
+    con = connect(args.db)
+    apply_migrations(con, Path(args.db).resolve(), CURRENT_SCHEMA_VERSION)
+    try:
+        # Default to all installed post-processing plugins when user invokes `post-process` with no plugin flag.
+        raw_spec = args.plugins
+        if raw_spec is None and not args.songbench and not args.cover_art:
+            raw_spec = "all"
+        plugin_ids = resolve_plugin_selection(
+            raw_spec,
+            plugins_dir=PLUGINS_DIR,
+            bundle_dir=PLUGIN_BUNDLE_DIR,
+            songbench=bool(args.songbench),
+            cover_art=bool(args.cover_art),
+        )
+        if not plugin_ids:
+            emit("post_process_complete", component="plugin", level="info",
+                 plugins=[], total_items=0, stages={}, message="No post-processing plugins selected or installed")
+            return 0
+
+        items: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+
+        # 1. Explicit --generation-ids (supports comma-separated and/or repeatable)
+        gen_ids: list[int] = []
+        for raw_chunk in (args.generation_ids or []):
+            for tok in str(raw_chunk).split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                try:
+                    gen_ids.append(int(tok))
+                except ValueError as err:
+                    raise ValueError(f"Invalid generation id: {tok}") from err
+
+        if gen_ids:
+            placeholders = ",".join("?" for _ in gen_ids)
+            rows = con.execute(
+                f"SELECT id, output_file FROM generations WHERE id IN ({placeholders}) ORDER BY id ASC",
+                gen_ids,
+            ).fetchall()
+            found_ids = {int(r["id"]) for r in rows}
+            missing_ids = [gid for gid in gen_ids if gid not in found_ids]
+            if missing_ids:
+                emit("log", component="plugin", level="warn",
+                     message=f"Generation id(s) not found: {', '.join(map(str, missing_ids))}")
+            for row in rows:
+                out_file = str(row["output_file"] or "")
+                if out_file and Path(out_file).is_file() and out_file not in seen_paths:
+                    seen_paths.add(out_file)
+                    items.append({"id": int(row["id"]), "output_file": out_file})
+
+        # 2. Explicit --audio file paths
+        for raw_audio in (args.audio or []):
+            audio_path = Path(raw_audio).expanduser().resolve()
+            if not audio_path.is_file():
+                raise ValueError(f"Audio file not found: {audio_path}")
+            key = str(audio_path)
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            row = con.execute(
+                "SELECT id FROM generations WHERE output_file = ? ORDER BY id DESC LIMIT 1",
+                (key,),
+            ).fetchone()
+            items.append({"id": int(row["id"]) if row else None, "output_file": key})
+
+        # 3. --missing: discover existing generations lacking scores or embedded cover art
+        if args.missing:
+            rows = con.execute(
+                """SELECT g.id, g.output_file, e.status AS eval_status
+                   FROM generations g
+                   LEFT JOIN songbench_evaluations e ON e.generation_id = g.id
+                   WHERE trim(COALESCE(g.output_file, '')) != ''
+                   ORDER BY g.created_at DESC, g.id DESC"""
+            ).fetchall()
+            limit = int(args.limit or 0)
+            for row in rows:
+                out_file = str(row["output_file"])
+                if out_file in seen_paths:
+                    continue
+                p = Path(out_file)
+                if not p.is_file():
+                    continue
+                needs_sb = "songbench" in plugin_ids and row["eval_status"] != "completed"
+                needs_cover = "coverartgen" in plugin_ids and not has_embedded_cover(p)
+                if needs_sb or needs_cover:
+                    seen_paths.add(out_file)
+                    items.append({
+                        "id": int(row["id"]),
+                        "output_file": out_file,
+                        "_eval_status": row["eval_status"],
+                    })
+                    if limit > 0 and len(items) >= limit:
+                        break
+
+        if not gen_ids and not (args.audio or []) and not args.missing:
+            raise ValueError("Specify --generation-ids, --audio, or --missing")
+
+        if not items:
+            emit("post_process_complete", component="plugin", level="info",
+                 plugins=plugin_ids, total_items=0, stages={}, message="No matching audio tracks to process")
+            return 0
+
+        sw_url, sw_token = _songwriter_env()
+        # Run each plugin stage only on items that actually need it (unless --force is set).
+        combined_stages: dict[str, Any] = {}
+        for pid in plugin_ids:
+            if args.force:
+                stage_items = items
+            elif pid == "songbench":
+                stage_items = []
+                for it in items:
+                    gid = it.get("id")
+                    if gid is None:
+                        stage_items.append(it)
+                        continue
+                    erow = con.execute(
+                        "SELECT status FROM songbench_evaluations WHERE generation_id = ?",
+                        (int(gid),),
+                    ).fetchone()
+                    if not erow or erow["status"] != "completed":
+                        stage_items.append(it)
+            elif pid == "coverartgen":
+                stage_items = [it for it in items if not has_embedded_cover(Path(it["output_file"]))]
+            else:
+                stage_items = items
+
+            if not stage_items:
+                combined_stages[pid] = {"ok": 0, "failed": 0, "skipped": len(items), "elapsed_sec": 0.0}
+                continue
+            stage_summary = run_plugin_batch(
+                con,
+                plugin_ids=[pid],
+                items=stage_items,
+                plugins_dir=PLUGINS_DIR,
+                bundle_dir=PLUGIN_BUNDLE_DIR,
+                emit=emit,
+                record_songbench_fn=record_songbench_result,
+                report_songwriter_fn=report_songwriter_generation,
+                songwriter_url=sw_url,
+                songwriter_token=sw_token,
+                cover_size=args.cover_size,
+            )
+            combined_stages[pid] = stage_summary["stages"].get(pid, {})
+
+        emit(
+            "post_process_complete",
+            component="plugin",
+            level="info",
+            plugins=plugin_ids,
+            total_items=len(items),
+            stages=combined_stages,
+        )
+        return 0
+    finally:
+        con.close()
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     global OUTPUT_DIR
     if args.output_dir:
         OUTPUT_DIR = Path(args.output_dir).resolve()
+
+    count = int(getattr(args, "count", 1) or 1)
+    if count < 1:
+        raise ValueError("--count must be at least 1")
+
+    plugin_ids = resolve_plugin_selection(
+        getattr(args, "plugins", "none"),
+        plugins_dir=PLUGINS_DIR,
+        bundle_dir=PLUGIN_BUNDLE_DIR,
+        songbench=bool(getattr(args, "songbench", False)),
+        cover_art=bool(getattr(args, "cover_art", False)),
+    )
 
     con = connect(args.db)
     apply_migrations(con, args.db, target_version=CURRENT_SCHEMA_VERSION)
@@ -3027,25 +3305,75 @@ def cmd_generate(args: argparse.Namespace) -> int:
     if strengths and not args.lora:
         raise ValueError("--lora-strength requires --lora")
     guidance = args.guidance if args.guidance is not None else args.cfg_scale
+    caption = args.caption or args.style or "Indie pop acoustic"
+    lora_spec = {"id": args.lora, "strengths": strengths} if args.lora else None
 
-    caption = args.caption or (args.style or "Indie pop acoustic")
-    generate_one(
-        con,
-        model_path=wpath,
-        caption=caption,
-        lyrics=args.lyrics or "",
-        duration=args.duration,
-        steps=args.steps,
-        guidance=guidance,
-        seed=args.seed if args.seed is not None else secrets.randbelow(1_000_000_000),
-        target_format=args.format,
-        model_id=mid,
-        family=fam,
-        cot=args.cot,
-        abc_file=args.abc_file,
-        title=args.title,
-        lora={"id": args.lora, "strengths": strengths} if args.lora else None,
-    )
+    status_path = Path(f"{Path(args.db).expanduser().resolve()}.direct-generation.json")
+    status = {"pid": os.getpid(), "title": args.title or "Untitled",
+              "model": mid, "started_at": time.time()}
+    temporary_status = status_path.with_name(f"{status_path.name}.{os.getpid()}.tmp")
+    generated_items: list[dict[str, Any]] = []
+    try:
+        temporary_status.write_text(json.dumps(status), encoding="utf-8")
+        temporary_status.replace(status_path)
+
+        # Stage 1: Audio generation. When generating multiple takes (--count > 1),
+        # keep one persistent EngineSession warm across all takes, then unload & shut down
+        # the music model cleanly before any post-processing plugins load.
+        with contextlib.ExitStack() as stack:
+            engine_session = (
+                stack.enter_context(EngineSession(engines_dir=ENGINES_DIR, bundle_dir=ENGINE_BUNDLE_DIR, emit=emit))
+                if count > 1 else None
+            )
+            for idx in range(count):
+                take_seed = (args.seed + idx) if args.seed is not None else secrets.randbelow(1_000_000_000)
+                item = generate_one(
+                    con,
+                    model_path=wpath,
+                    caption=caption,
+                    lyrics=args.lyrics or "",
+                    duration=args.duration,
+                    steps=args.steps,
+                    guidance=guidance,
+                    seed=take_seed,
+                    target_format=args.format,
+                    model_id=mid,
+                    family=fam,
+                    cot=args.cot,
+                    abc_file=args.abc_file,
+                    index=idx + 1,
+                    total=count,
+                    title=args.title,
+                    lora=lora_spec,
+                    engine_session=engine_session,
+                )
+                generated_items.append(item)
+
+        # Stage 2+: Staged post-processing plugins (each plugin loads once for all takes, then unloads).
+        if plugin_ids and generated_items:
+            sw_url, sw_token = _songwriter_env()
+            run_plugin_batch(
+                con,
+                plugin_ids=plugin_ids,
+                items=generated_items,
+                plugins_dir=PLUGINS_DIR,
+                bundle_dir=PLUGIN_BUNDLE_DIR,
+                emit=emit,
+                record_songbench_fn=record_songbench_result,
+                report_songwriter_fn=report_songwriter_generation,
+                songwriter_url=sw_url,
+                songwriter_token=sw_token,
+                cover_size=int(getattr(args, "cover_size", 1024) or 1024),
+            )
+    finally:
+        try:
+            active = json.loads(status_path.read_text(encoding="utf-8"))
+            if active.get("pid") == os.getpid():
+                status_path.unlink()
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            pass
+        temporary_status.unlink(missing_ok=True)
+        con.close()
     return 0
 
 
@@ -3074,7 +3402,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     lora_sel = {"id": args.lora, "strengths": strengths} if args.lora else None
     seed = args.seed if args.seed is not None else secrets.randbelow(1_000_000_000)
-    cot = args.cot if args.cot != "off" else "melody"
+    cot_values = (controls.get("cot") or {}).get("values") or ["full", "melody", "off"]
+    cot = args.cot if args.cot != "off" else ("melody" if "melody" in cot_values else "full")
     guidance = args.guidance
     if "guidance" in controls:
         guidance = chosen_control(manifest, "guidance", guidance)
@@ -3123,12 +3452,25 @@ def cmd_worker(args: argparse.Namespace) -> int:
     if args.output_dir:
         OUTPUT_DIR = Path(args.output_dir).resolve()
 
+    cli_plugins = resolve_plugin_selection(
+        getattr(args, "plugins", "none"),
+        plugins_dir=PLUGINS_DIR,
+        bundle_dir=PLUGIN_BUNDLE_DIR,
+        songbench=bool(getattr(args, "songbench", False)),
+        cover_art=bool(getattr(args, "cover_art", False)),
+    )
+    batch_plugins = bool(getattr(args, "batch_plugins", False))
+    cover_size = int(getattr(args, "cover_size", 1024) or 1024)
+    if args.post_process and cli_plugins:
+        raise ValueError("Cannot combine --post-process (app host) with CLI --plugins/--songbench/--cover-art")
+
     con = connect(args.db)
     apply_migrations(con, Path(args.db).resolve(), CURRENT_SCHEMA_VERSION)
     seed_models(con)
     retry_songwriter_reports(con)
-    # With --post-process the app runs the installed plugins (SongBench) after each song and
-    # replies on stdin; without it (command line) songs are generated without plugins.
+    # With --post-process the app runs the installed plugins (SongBench, CoverArtGen) after each
+    # song and replies on stdin; with CLI --plugins/--songbench/--cover-art the worker runs them
+    # directly (either per-song or staged at the end when --batch-plugins is enabled).
     plugin_host = bool(args.post_process)
     interrupted = con.execute(
         """UPDATE songbench_evaluations
@@ -3151,81 +3493,129 @@ def cmd_worker(args: argparse.Namespace) -> int:
              message=f"Marked {interrupted} interrupted evaluation(s) retryable")
     idle_since = None
     done = 0
+    pending_plugin_items: list[dict[str, Any]] = []
+    # Reuse a warm EngineSession when running standalone CLI batch mode (no per-song external plugin host).
+    use_warm_engine = not plugin_host and (batch_plugins or not cli_plugins)
 
     emit("log", component="worker", level="info", message="Starting job queue consumer")
 
-    while True:
-        row = con.execute(
-            "SELECT * FROM jobs WHERE status='queued' ORDER BY position ASC, id ASC LIMIT 1"
-        ).fetchone()
+    with contextlib.ExitStack() as stack:
+        engine_session = (
+            stack.enter_context(EngineSession(engines_dir=ENGINES_DIR, bundle_dir=ENGINE_BUNDLE_DIR, emit=emit))
+            if use_warm_engine else None
+        )
+        while True:
+            row = con.execute(
+                "SELECT * FROM jobs WHERE status='queued' ORDER BY position ASC, id ASC LIMIT 1"
+            ).fetchone()
 
-        if not row:
-            if idle_since is None:
-                idle_since = time.time()
-                emit("queue_idle", component="queue", level="debug", processed=done)
-            elif time.time() - idle_since >= 1.0:
-                emit("log", component="worker", level="info", message="Queue drained; worker exiting")
-                return 0
-            time.sleep(0.25)
-            continue
+            if not row:
+                if idle_since is None:
+                    idle_since = time.time()
+                    emit("queue_idle", component="queue", level="debug", processed=done)
+                elif time.time() - idle_since >= 1.0:
+                    # Unload music engine cleanly before running staged post-processing plugins.
+                    if engine_session is not None:
+                        engine_session.close()
+                    if cli_plugins and batch_plugins and pending_plugin_items:
+                        sw_url, sw_token = _songwriter_env()
+                        run_plugin_batch(
+                            con,
+                            plugin_ids=cli_plugins,
+                            items=pending_plugin_items,
+                            plugins_dir=PLUGINS_DIR,
+                            bundle_dir=PLUGIN_BUNDLE_DIR,
+                            emit=emit,
+                            record_songbench_fn=record_songbench_result,
+                            report_songwriter_fn=report_songwriter_generation,
+                            songwriter_url=sw_url,
+                            songwriter_token=sw_token,
+                            cover_size=cover_size,
+                        )
+                        pending_plugin_items.clear()
+                    emit("log", component="worker", level="info", message="Queue drained; worker exiting")
+                    con.close()
+                    return 0
+                time.sleep(0.25)
+                continue
 
-        idle_since = None
-        emit("log", component="worker", level="info", message=f"Claimed job #{row['id']}", detail=f"seed={row['seed']} model={row['model_id']}")
-        con.execute("UPDATE jobs SET status='running', started_at=? WHERE id=?",
-                    (time.time(), row["id"]))
-        con.commit()
-
-        params = json.loads(row["params"] or "{}")
-        try:
-            wpath, mid, fam = resolve_model(con, row["model_id"])
-            found = engine_for(mid)
-            manifest = found[1] if found else {}
-            cot = params.get("cot")
-            if cot is None and "cot" in engine_controls(manifest):
-                cot = control_default(manifest, "cot")
-            item = generate_one(
-                con,
-                model_path=wpath,
-                caption=row["caption"],
-                lyrics=row["lyrics"] or "",
-                duration=float(params.get("duration", 60.0)),
-                steps=params.get("steps"),
-                guidance=params.get("guidance"),
-                seed=int(row["seed"] or 0),
-                target_format=str(params.get("format", "mp3")),
-                model_id=mid,
-                family=fam,
-                cot=str(cot or ""),
-                abc_file=params.get("abc_file"),
-                extra_options=params.get("options") if isinstance(params.get("options"), dict) else None,
-                lora=params.get("lora"),
-                prompt_id=row["prompt_id"],
-                job_id=row["id"],
-                index=done + 1,
-                total=1,
-                title=params.get("songwriter_title") or params.get("title"),
-                genre=params.get("genre"),
-                subgenre=params.get("subgenre"),
-            )
-            songwriter_id = params.get("songwriter_id")
-            if songwriter_id:
-                con.execute(
-                    """UPDATE generations SET songwriter_id=?, songwriter_revision=?,
-                              songwriter_generation_uuid=?, songwriter_report_status='pending'
-                       WHERE id=?""",
-                    (songwriter_id, params.get("songwriter_revision"),
-                     str(uuid.uuid4()), int(item["id"])),
-                )
-                con.commit()
-            if plugin_host:
-                plugin_host = post_process(con, item)
-            report_songwriter_generation(con, int(item["id"]))
-            done += 1
-        except Exception as e:
-            con.execute("UPDATE jobs SET status='error', error=?, finished_at=? WHERE id=?",
-                        (str(e), time.time(), row["id"]))
+            idle_since = None
+            emit("log", component="worker", level="info", message=f"Claimed job #{row['id']}", detail=f"seed={row['seed']} model={row['model_id']}")
+            con.execute("UPDATE jobs SET status='running', started_at=? WHERE id=?",
+                        (time.time(), row["id"]))
             con.commit()
-            emit("error", message=f"Job {row['id']} failed: {e}")
+
+            params = json.loads(row["params"] or "{}")
+            try:
+                wpath, mid, fam = resolve_model(con, row["model_id"])
+                found = engine_for(mid)
+                manifest = found[1] if found else {}
+                cot = params.get("cot")
+                if cot is None and "cot" in engine_controls(manifest):
+                    cot = control_default(manifest, "cot")
+                item = generate_one(
+                    con,
+                    model_path=wpath,
+                    caption=row["caption"],
+                    lyrics=row["lyrics"] or "",
+                    duration=float(params.get("duration", 60.0)),
+                    steps=params.get("steps"),
+                    guidance=params.get("guidance"),
+                    seed=int(row["seed"] or 0),
+                    target_format=str(params.get("format", "mp3")),
+                    model_id=mid,
+                    family=fam,
+                    cot=str(cot or ""),
+                    abc_file=params.get("abc_file"),
+                    extra_options=params.get("options") if isinstance(params.get("options"), dict) else None,
+                    lora=params.get("lora"),
+                    prompt_id=row["prompt_id"],
+                    job_id=row["id"],
+                    index=done + 1,
+                    total=1,
+                    title=params.get("title") or params.get("songwriter_title"),
+                    genre=params.get("genre"),
+                    subgenre=params.get("subgenre"),
+                    engine_session=engine_session,
+                )
+                songwriter_id = params.get("songwriter_id")
+                if songwriter_id:
+                    con.execute(
+                        """UPDATE generations SET songwriter_id=?, songwriter_revision=?,
+                                  songwriter_generation_uuid=?, songwriter_report_status='pending'
+                           WHERE id=?""",
+                        (songwriter_id, params.get("songwriter_revision"),
+                         str(uuid.uuid4()), int(item["id"])),
+                    )
+                    con.commit()
+                if plugin_host:
+                    plugin_host = post_process(con, item)
+                elif cli_plugins:
+                    if batch_plugins:
+                        pending_plugin_items.append(item)
+                    else:
+                        sw_url, sw_token = _songwriter_env()
+                        run_plugin_batch(
+                            con,
+                            plugin_ids=cli_plugins,
+                            items=[item],
+                            plugins_dir=PLUGINS_DIR,
+                            bundle_dir=PLUGIN_BUNDLE_DIR,
+                            emit=emit,
+                            record_songbench_fn=record_songbench_result,
+                            report_songwriter_fn=report_songwriter_generation,
+                            songwriter_url=sw_url,
+                            songwriter_token=sw_token,
+                            cover_size=cover_size,
+                        )
+                if not (cli_plugins and batch_plugins and "songbench" in cli_plugins):
+                    report_songwriter_generation(con, int(item["id"]))
+                done += 1
+            except Exception as e:
+                con.execute("UPDATE jobs SET status='error', error=?, finished_at=? WHERE id=?",
+                            (str(e), time.time(), row["id"]))
+                con.commit()
+                emit("error", message=f"Job {row['id']} failed: {e}")
 
 def cmd_convert(args: argparse.Namespace) -> int:
     # --tags-from lets an export (e.g. a plugin render in a temp WAV) inherit the
@@ -3328,7 +3718,7 @@ def cmd_retag(args: argparse.Namespace) -> int:
         prov = job_provenance(con, row["job_id"])
         found = engine_for(row["model_id"] or "")
         manifest = found[1] if found else {}
-        tagline = _engine_block(manifest).get("prompt_format") == "tagline"
+        tagline = _engine_block(manifest).get("prompt_format") in ("tagline", "prose")
         gen = {k: v for k, v in (meta.get("gen") or {}).items() if k != "generation_params"}
         gen.update({k: v for k, v in {
             "model": row["model_id"], "seed": row["seed"],
@@ -3430,66 +3820,47 @@ def cmd_spectrogram(args: argparse.Namespace) -> int:
     return 0
 
 def cmd_search(args: argparse.Namespace) -> int:
-    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-    os.environ["TQDM_DISABLE"] = "1"
-    os.environ["TRANSFORMERS_VERBOSITY"] = "error"
-    import numpy as np
-    import mlx.core as mx
-    import mlx_lm
-
-    if not EMBEDDINGS_FILE.exists() or not EMBEDDINGS_IDS_FILE.exists():
-        print(json.dumps([]))
-        return 1
-
-    matrix = np.load(str(EMBEDDINGS_FILE))
-    pids = np.load(str(EMBEDDINGS_IDS_FILE))
-
-    model, tokenizer = mlx_lm.load(EMBEDDING_MODEL_ID)
-    tokens = tokenizer.encode(args.query)
-    x = mx.array(np.array([tokens], dtype=np.int32))
-    out = model.model(x)
-    pooled = out.mean(axis=1)
-    normed = pooled / mx.linalg.norm(pooled, axis=1, keepdims=True)
-    normed_f32 = normed.astype(mx.float32)
-    mx.eval(normed_f32)
-    q_vec = np.array(normed_f32)[0]
-
-    sims = matrix @ q_vec
-    top_k = min(args.limit, len(sims))
-    top_indices = np.argpartition(-sims, top_k)[:top_k]
-    top_indices = top_indices[np.argsort(-sims[top_indices])]
-
+    """Fast full-text search across curated, user, and auto-saved generated templates."""
     con = connect(args.db)
-    ordered_pids = [int(pids[idx]) for idx in top_indices]
-    score_by_pid = {int(pids[idx]): float(sims[idx]) for idx in top_indices}
+    tokens = [t for t in re.findall(r"[a-z0-9]+", (args.query or "").lower()) if t]
+    if not tokens:
+        print(json.dumps([]))
+        return 0
 
-    # Single batched lookup instead of one query per result.
-    placeholders = ",".join("?" * len(ordered_pids))
-    rows_by_id = {}
-    if ordered_pids:
-        for row in con.execute(
-            f"SELECT id, slug, title, genre, subgenre, bpm, music_key, scale, vocal "
-            f"FROM prompts WHERE id IN ({placeholders})",
-            ordered_pids,
-        ):
-            rows_by_id[row["id"]] = row
+    limit = max(1, int(args.limit or 50))
+    fts_query = " OR ".join(f'"{t}"*' for t in tokens)
+    rows = []
+    try:
+        rows = con.execute(
+            """SELECT p.id, p.slug, p.title, p.genre, p.subgenre, p.bpm, p.music_key,
+                      p.scale, p.vocal, p.source, p.created_at, bm25(prompts_fts) AS rank
+               FROM prompts_fts
+               JOIN prompts p ON p.id = prompts_fts.rowid
+               WHERE prompts_fts MATCH ?
+               ORDER BY rank ASC, p.created_at DESC
+               LIMIT ?""",
+            (fts_query, limit),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
 
-    results = []
-    for pid in ordered_pids:   # preserve similarity ranking
-        row = rows_by_id.get(pid)
-        if row:
-            results.append({
-                "id": row["slug"],
-                "db_id": row["id"],
-                "title": row["title"],
-                "genre": row["genre"],
-                "subgenre": row["subgenre"],
-                "bpm": row["bpm"],
-                "key": row["music_key"],
-                "scale": row["scale"],
-                "vocal": row["vocal"],
-                "score": round(score_by_pid[pid], 4)
-            })
+    results = [
+        {
+            "id": row["slug"],
+            "db_id": row["id"],
+            "title": row["title"],
+            "genre": row["genre"],
+            "subgenre": row["subgenre"],
+            "bpm": row["bpm"],
+            "key": row["music_key"],
+            "scale": row["scale"],
+            "vocal": row["vocal"],
+            "source": row["source"],
+            "created_at": row["created_at"],
+            "score": round(abs(float(row["rank"])), 4),
+        }
+        for row in rows
+    ]
     print(json.dumps(results))
     return 0
 
@@ -3915,11 +4286,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--guidance", type=float, default=None)
     p_gen.add_argument("--cfg-scale", type=float, default=None)
     p_gen.add_argument("--seed", type=int, default=None)
+    p_gen.add_argument("--count", type=int, default=1, help="Number of takes to generate in one warm engine session")
     p_gen.add_argument("--format", default="mp3", choices=["wav", "mp3", "m4a", "flac"])
     p_gen.add_argument("--cot", default="full", choices=["full", "melody", "off"])
     p_gen.add_argument("--abc-file", default=None)
     p_gen.add_argument("--lora")
     p_gen.add_argument("--lora-strength", action="append", default=[], metavar="STAGE=VALUE")
+    p_gen.add_argument("--plugins", default="none",
+                       help="Post-processing plugins to run after audio finishes: none, all, or comma-separated ids (songbench,coverartgen)")
+    p_gen.add_argument("--songbench", action="store_true", help="Shorthand to run SongBench scoring after generation")
+    p_gen.add_argument("--cover-art", action="store_true", help="Shorthand to run CoverArtGen after generation")
+    p_gen.add_argument("--cover-size", type=int, default=1024, help="Square cover art pixel size (256-2048, multiple of 16)")
     p_gen.set_defaults(func=cmd_generate)
 
     # plan (symbolic ABC score only, without audio rendering)
@@ -3935,10 +4312,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--lora-strength", action="append", default=[], metavar="STAGE=VALUE")
     p_plan.set_defaults(func=cmd_plan)
 
+    # plugins
+    p_plug = sub.add_parser("plugins", help="Inspect installed post-processing plugins")
+    plug_sub = p_plug.add_subparsers(dest="plugins_command", required=True)
+    plug_sub.add_parser("list", help="List bundled and installed plugins as JSON").set_defaults(func=cmd_plugins)
+
+    # post-process (staged batch runner over existing generations or audio files)
+    p_pp = sub.add_parser("post-process", help="Run post-processing plugins in staged batches (one warm model at a time)")
+    p_pp.add_argument("--plugins", default=None,
+                      help="Plugins to run: all (default), none, or comma-separated ids (songbench,coverartgen)")
+    p_pp.add_argument("--songbench", action="store_true", help="Run SongBench scoring")
+    p_pp.add_argument("--cover-art", action="store_true", help="Run CoverArtGen artwork embedding")
+    p_pp.add_argument("--cover-size", type=int, default=1024, help="Square cover art pixel size (256-2048, multiple of 16)")
+    p_pp.add_argument("--generation-ids", action="append", default=[], metavar="ID[,ID...]",
+                      help="Generation ID(s) to process (comma-separated or repeatable)")
+    p_pp.add_argument("--audio", nargs="+", default=[], help="Audio file path(s) to process directly")
+    p_pp.add_argument("--missing", action="store_true",
+                      help="Select existing generations missing scores and/or embedded cover art")
+    p_pp.add_argument("--limit", type=int, default=0, help="Max tracks to select with --missing (0 = all)")
+    p_pp.add_argument("--force", action="store_true", help="Re-run plugins even when score or cover art already exists")
+    p_pp.set_defaults(func=cmd_post_process)
+
     # worker
     p_worker = sub.add_parser("worker")
     p_worker.add_argument("--post-process", action="store_true",
-                          help="After each song, emit post_process and wait for the plugin results on stdin")
+                          help="After each song, emit post_process and wait for the app plugin host on stdin")
+    p_worker.add_argument("--plugins", default="none",
+                          help="Run CLI plugins directly: none, all, or comma-separated ids (songbench,coverartgen)")
+    p_worker.add_argument("--songbench", action="store_true", help="Shorthand to run SongBench in CLI worker mode")
+    p_worker.add_argument("--cover-art", action="store_true", help="Shorthand to run CoverArtGen in CLI worker mode")
+    p_worker.add_argument("--cover-size", type=int, default=1024, help="Square cover art pixel size (256-2048, multiple of 16)")
+    p_worker.add_argument("--batch-plugins", action="store_true",
+                          help="Drain all queued audio jobs with a warm engine first, then run each plugin in one warm batch")
     p_worker.set_defaults(func=cmd_worker)
 
     # Record a SongBench plugin result obtained outside the queue (the app's Eval button)
@@ -4048,7 +4453,7 @@ def main() -> None:
     try:
         ret = args.func(args)
     except (ValueError, OSError) as error:
-        if args.cmd != "generate":
+        if args.cmd not in ("generate", "post-process", "worker"):
             raise
         print(str(error).splitlines()[0], file=sys.stderr)
         ret = 1

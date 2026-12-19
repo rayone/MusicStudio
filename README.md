@@ -21,20 +21,21 @@
 
 ## What it does
 
-MusicStudio turns a style description plus lyrics into a finished, mastered, tagged audio file. It wraps two open text-to-music model families in one SwiftUI app:
+MusicStudio turns a style description plus lyrics into a finished, mastered, tagged audio file. It wraps three open text-to-music model families in one SwiftUI app:
 
 | Model family | How it works | Best for |
 |---|---|---|
 | **MiniMax Music 3** (4bit / 6bit / mxfp8 / 8bit / bf16) | Diffusion transformer with flow matching. Takes a structured music prompt. 44.1 kHz output. | Polished, radio-style mixes from a detailed prompt |
 | **YuE2-3B** (8bit / bf16) | Language model that can first write a symbolic ABC score (chords + melody), then renders audio from it. 48 kHz output. | Songs where melody and harmony structure matter, or when you want to supply your own score |
+| **ACE Music V1 Flash** (bf16) | Looped language model that plans the song and can write an ABC score first, then a DiT and audio decoder render it while it is written. Up to 10 minutes, 48 kHz. Built on [ACE Music](https://acemusic.ai). | Long songs, fast drafts, and fixing tempo, key or meter as values |
 
 Around the models it gives you:
 
-- **A style library of >1000 presets** with one search: presets containing your words come first (title, then style, then description), followed by related presets found by meaning with on-device embeddings. Filter by key, scale, vocal, meter, register and language.
-- **A lyrics editor** with one-click structure tags (`[Verse]`, `[Chorus]`, …) and a live token budget.
-- **An ABC score editor** for YuE2's symbolic planning ("CoT mode"). It only appears when the selected mode actually uses a score.
+- **A model-aware Style & Template Library** (`⌘L` browser + resizable inline drawer) with curated Universal and engine-specific templates plus automatic capture of every generated song's vibe, prompt, lyric segment blueprint, model, and parameters. Fast instant search, synonym matching, creation timestamps, and dynamic metadata filter pills (model, genre, favorites, key, scale, vocal, meter, language).
+- **A lyrics editor** with one-click structure tags (`[Verse]`, `[Chorus]`, …), non-destructive template section loading, and a live token budget.
+- **An ABC score editor** for ACE Music and YuE2 symbolic planning ("CoT mode"). It only appears when the selected mode actually uses a score.
 - **A persistent render queue** with batches, seed locking, pause/resume and ETAs calibrated from your own past renders.
-- **Automatic post-processing:** loudness normalisation to −14 LUFS / −1 dBTP, conversion to WAV, MP3, M4A or FLAC, and rich metadata tags. The untouched render is kept as `_raw.wav`.
+- **Automatic post-processing & CLI batching:** loudness normalisation to −14 LUFS / −1 dBTP, conversion to WAV, MP3, M4A or FLAC, rich metadata tags, plus optional SongBench scoring and CoverArtGen artwork — runnable from both the UI and the [CLI](docs/CLI.md#post-process) with staged warm-session batching (`generate --count N --plugins all`, `post-process --missing`, `worker --batch-plugins`). The untouched render is kept as `_raw.wav`.
 - **A Studio tab** for reviewing tracks: spectrogram, measured tempo, key, loudness and spectral analysis, live Audio Unit effects and offline VST3 effects. A mastering chain (EQ, air lift, artifact reduction) is available from the [command line](docs/CLI.md#master).
 - **SongBench quality scoring** across 7 musical dimensions (academic use only; see [Licensing](#licensing)).
 - [**Songwriter integration:**](https://github.com/rayone/songwriter) import ready-made songs from a [Songwriter](docs/songwriter-api-contract.md) server and report results back. Imported songs are saved as `[Title]_[Timestamp].mp3`.

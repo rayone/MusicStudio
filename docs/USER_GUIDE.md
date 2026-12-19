@@ -97,8 +97,11 @@ MusicStudio runs two model families locally on Apple Silicon through MLX.
 | MiniMax-Music3-bf16 | MiniMax Music 3 | bf16 | 28.52 GB | 96 GB | 44.1 kHz |
 | YuE2-3B-8bit (recommended) | YuE2-3B | 8bit | 5.58 GB | 24 GB | 48 kHz |
 | YuE2-3B-bf16 | YuE2-3B | bf16 | 7.26 GB | 48 GB | 48 kHz |
+| ACE-Music-V1-Flash-bf16 (recommended) | ACE Music V1 Flash | bf16 | 13.66 GB | 48 GB | 48 kHz |
 
-MiniMax weights come from `mlx-community/MiniMax-Music3-*`. YuE2 weights come from `vanch007/mlx-Yue2-3B` and use the `m-a-p/YuE2-Vae` decoder. Both families support lyrics, instrumentals and up to 360 seconds of audio. Only YuE2 supports CoT planning and ABC scores.
+MiniMax weights come from `mlx-community/MiniMax-Music3-*`. YuE2 weights come from `vanch007/mlx-Yue2-3B` and use the `m-a-p/YuE2-Vae` decoder. ACE Music weights come from `ACE-Music/ACE-Music-V1-Flash`; only the BF16 language model is downloaded, with the drafter, DiT and decoder folders. MiniMax and YuE2 support up to 360 seconds of audio, ACE Music up to 600. YuE2 and ACE Music can write an ABC score first and follow one you supply.
+
+ACE Music's Generation Parameters add menus for Length (aim for the Duration, or let the plan pick), Key, Meter, Solver, Loop passes, Render (streamed or whole song), Seam frames, Score bars, Memory (Staged for small-memory Macs) and drafting. An Advanced section holds BPM and the plan, score and music sampling values. "ACE Music" beside the family name links to acemusic.ai, as its license requires.
 
 MusicStudio supports one compatible music LoRA per generation. In **Settings > Models & Weights**, download a listed adapter or import a compatible `.safetensors` file under its model family. The source and license are shown before download; the base model's license still applies. Remove deletes only MusicStudio's copy.
 
@@ -163,8 +166,10 @@ From left to right:
 
 ### Create tab
 
-Left column: the Style & Preset Library, the prompt editor, and Generation Parameters.
-Right column: the Lyrics editor, the ABC Symbolic Score editor (YuE2 with CoT Full or Melody only), and Generation History with the player bar.
+Left column: the resizable Style & Template Library, the Style Prompt editor, and Generation Parameters.
+Right column: the `SONG TITLE` field, the Lyrics editor, the ABC Symbolic Score editor (ACE Music / YuE2 with score planning enabled), and Generation History with the player bar.
+
+The `SONG TITLE` field names the song: its output files, tags, queue row and history row. Importing from Songwriter or reloading a render from History fills it in; selecting a style template never overwrites your song title. Left empty, a take uses the Songwriter title or `Untitled`. Editing a queued job's title renames that job before it renders.
 
 ### Studio tab
 
@@ -201,68 +206,56 @@ Console height and whether it opens on launch are set in Settings > Layout.
 
 ---
 
-## 4. Style library
+## 4. Style & template library
 
-The Style & Preset Library holds the bundled style presets plus any you create. The header shows "N of M presets" for the current search and filters, plus the number of related presets.
+A **Template** is a reusable music-creation blueprint capturing a track's vibe, mood, style prompt, lyric segment structure (section tags only, no sung words), target model, and model parameters. The library starts with a curated set of Universal and model-specific templates, and **every song you generate automatically saves its prompt, lyric segments, and metadata as a template** — named by music style/genre/vibe (never the song title) and stamped with its creation date.
 
-### Search
+You can browse templates inline in the Create tab (collapsible and vertically resizable by dragging its bottom handle) or open the full resizable **Template Browser** sheet with **Browse** (`⌘L`).
 
-There is one search field. Type words or describe a sound, for example "dark trance" or "sad piano ballad". Results update as you type and come in two groups:
+### Search & sorting
 
-1. **Matches** contain every word you typed, each as the start of a word ("synth" also finds "synthwave"; filler words such as "the" or "with" are ignored). They are ranked by where the words appear: presets with all the words in the title first, then words in the style (genre, subgenre, moods, instruments, tags, vocal, key, BPM), then words only in the description. Titles containing your words as a phrase rank highest.
-2. **Related** presets follow under a "Related" heading. They have a similar style or mood by meaning, using the on-device `Qwen3-Embedding-0.6B-4bit-DWQ` model, even when they don't contain your words. They appear about a second after you stop typing, for searches of 3 or more characters. If no preset contains every word (for example a misspelling), only related presets are shown.
+Type any combination of style name, genre, mood, instrument, BPM, key, model, section tag, or date (for example `"dark synthwave 118"`, `"yue2 ballad"`, or `"2026-12"`). Results update live in two groups:
 
-While searching, results are in **Best match** order. Click TITLE, GENRE or BPM to sort by that column instead; click **Best match** to go back. The x button clears the search and lists every preset by title.
+1. **Exact matches** containing every typed term (prefix matching across title, genre, subgenre, moods, instruments, tags, lyric segments, model, BPM, key, date, and prompt), ranked by relevance.
+2. **Related** templates with matching mood/genre synonyms under a **Related** heading.
 
-### Filters
+By default templates sort **Newest first** (with built-in starter templates listed below chronologically dated templates). You can also sort by **Oldest**, **Title**, **Genre**, **BPM**, or **Model**.
 
-The filter button (funnel icon) shows dropdowns:
+### Dynamic metadata pills & filters
 
-| Filter | Options |
-|---|---|
-| Key | All, C through B |
-| Scale | All, major, minor |
-| Vocal | All, male, female, duet, choir, instrumental, unknown |
-| Meter | All, 4/4, 3/4, 12/8, 6/8 |
-| Register | All, tenor and other vocal registers, none |
-| Lang | All, english, mandarin, cantonese, instrumental |
+Every filter pill is generated dynamically from the metadata present in your library (with live counts that update immediately as you create, favorite, or delete templates):
 
-Reset All clears every filter.
+- **Model & Favorites strip:** `All`, one pill per model family present in your templates (e.g., `ACE Flash`, `MiniMax 3`, `YuE2`, `Universal`), plus a `★` Favorites pill whenever starred templates exist.
+- **Genre strip:** Dynamic genre pills with live counts reflecting the active model/favorites filter, plus any active `#keyword` chips.
+- **Filters drawer (funnel icon):** Dynamic Key, Scale, Vocal, Meter, Register, and Language dropdowns populated strictly from values present in your templates.
 
-### Keyword chips
+### Selecting a template
 
-Active keyword tags appear as chips above the table. Every chip's words must appear in a preset, matched the same way as the search. Click a chip's x to remove one or Clear Tags to remove all. The table refilters as chips change.
+- **Model-specific templates** automatically switch the active model to that engine (when installed locally) and apply its native prompt, lyric segments, and saved parameters.
+- **Universal templates** stay on your active model and generate a model-specific prompt and engine parameters for it (ACE prose, MiniMax structured metadata, or YuE2 tagline).
+- Selecting a template **never overwrites** your `SONG TITLE`. Lyric segments auto-load when the Lyrics editor is empty or holds an unfilled skeleton; if you already have custom lyrics written, a non-destructive **Load Sections** banner lets you opt in without losing your text.
 
-### Presets table
+### New / Edit Style Template
 
-Columns: TITLE, GENRE, BPM, KEY, VOCAL. Presets you created show a USER badge and can be deleted (with confirmation). Selecting a preset fills the prompt editor in the format the current model expects.
+Click **+ New** (library header), **Save Template** (above the prompt editor), or the pencil icon on any template row to open the resizable **Style Template** editor:
 
-### New Preset and Save as Preset
-
-New Preset (in the library header) and Save as Preset (above the prompt editor) open the New Style Preset sheet. Fields:
-
-- PRESET TITLE (required), GENRE, SUBGENRE, BPM, KEY, SCALE, VOCAL, TIME SIG, LANGUAGE.
-- INSTRUMENTS, MOODS and TAGS (comma-separated).
-- PRODUCTION TIP / NOTES.
-- STYLE PROMPT / CAPTION, with Copy from Studio Caption to pull in what's in the prompt editor.
-
-Click Save Preset to add it to the library.
-
-### Convert from Caption
-
-With a YuE2 model active, the prompt editor shows Convert from Caption. If a preset is selected, it builds a tagline from the preset's fields (language, genre, subgenre and so on). Otherwise it collapses whatever is in the editor (for example a multi-line MiniMax prompt) into a comma-separated tagline by keeping the values after each `Field:` and dropping section headers.
+- **STYLE / MUSIC TYPE NAME \*** and **TARGET MODEL** (`Universal` or a specific engine family).
+- **GENRE**, **SUBGENRE**, **Instrumental** toggle, **BPM**, **DURATION (s)**, **KEY**, **SCALE**, **METER**, **VOCAL**, **REGISTER**, **LANGUAGE**.
+- Optional checkbox to capture the active engine's current parameters (steps, guidance, solver, etc.).
+- **INSTRUMENTS**, **MOODS**, **TAGS**, and **PRODUCTION NOTES / TIP**.
+- **STYLE PROMPT / CAPTION** (with **Copy from Studio Editor**) and **LYRIC SEGMENTS / STRUCTURE** (with **Extract from Studio Lyrics**).
 
 ---
 
 ## 5. Prompts per model family
 
-The editor title tells you which format is expected: MUSIC PROMPT (MiniMax) or STYLE TAGLINE (YuE2). The editor shows a character count and has a Clear button.
+The prompt editor adapts to whichever engine is active and shows the active model badge alongside a **Re-adapt** button whenever a template is selected:
 
-MiniMax Music 3 uses a structured, multi-line prompt. Bundled presets render into sections such as Global Metadata, Vocal Details and Arrangement, with `Field: value` lines. Longer, specific prompts work well, within the token budget (section 6).
+- **ACE Music V1 Flash** uses rich descriptive prose (`prompt_format: "prose"`) alongside explicit engine controls for BPM, Key/Scale, Meter, Duration, Steps, Guidance, Solver, and CoT planning.
+- **MiniMax Music 3** uses a structured, multi-line prompt (`Global Metadata`, `Vocal Details`, `Arrangement` with `Field: value` lines) and lowercase lyric section tags (`[verse]`, `[chorus]`).
+- **YuE2-3B** uses a crisp comma-separated style tagline (language, genre, vocal character, instruments, mood, BPM) and title-case lyric section tags (`[Verse]`, `[Chorus]`).
 
-YuE2-3B uses a short tagline of comma-separated descriptors, for example genre, mood, instruments, vocal type and tempo. If you pass a structured prompt anyway, the engine extracts the short values from `Field: value` lines before sending it to YuE2.
-
-Switching models re-renders the prompt automatically: to a tagline when you switch to YuE2, and back to the preset's structured prompt when you switch to MiniMax (if a preset is selected). Hand-typed text is left alone when switching to MiniMax, since a tagline is still valid MiniMax input.
+Switching models while a template is selected automatically re-adapts the prompt, lyric tag casing, and engine controls for the newly selected model. Hand-typed text is preserved when no template is selected.
 
 ---
 
@@ -391,7 +384,7 @@ The pre-click ETA starts from a formula per model and quantization: model load t
 Files go to the output folder (default `~/.MusicStudio/output`).
 
 - Audio files use `[Song Title].[Take Number].<ext>`, for example `Snowbear 3.0.1.mp3` and `Snowbear 3.0.2.mp3`. Takes are numbered independently for each song title, starting at 1.
-- The saved song title supplies the name; missing titles use `Untitled`. Filename-unsafe characters become spaces, whitespace is collapsed, and titles are capped at 80 characters.
+- The Title field supplies the name (see Create tab); missing titles use `Untitled`. Filename-unsafe characters become spaces, whitespace is collapsed, and titles are capped at 80 characters.
 - ABC scores, raw WAVs and spectrogram caches follow the same stem. Existing files are never overwritten; reserved or occupied take numbers are skipped, so gaps are possible.
 - To rename an older library, close the app and stop the worker, then preview `studio.py rename-outputs` and apply with `--apply`. The command preserves audio bytes and updates history, companion and queue paths; it retains a database backup and recovery manifest.
 

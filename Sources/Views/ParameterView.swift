@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 public struct ParameterView: View {
     @ObservedObject var vm: StudioViewModel
     @State private var isDropTargeted = false
+    @AppStorage("layoutShowAdvancedEngineControls") private var showAdvancedControls = false
 
     public init(vm: StudioViewModel) {
         self.vm = vm
@@ -62,6 +63,14 @@ public struct ParameterView: View {
                 .padding(.vertical, 2)
                 .background(Theme.blue.opacity(0.12))
                 .cornerRadius(4)
+
+            // Attribution an engine's model license requires on this screen (ACE Music).
+            if let credit = vm.engineSpec?.engine.attribution, let url = URL(string: credit.url) {
+                Link(credit.text, destination: url)
+                    .font(Theme.small)
+                    .foregroundColor(Theme.cyan)
+                    .help(credit.url)
+            }
         }
     }
 
@@ -235,35 +244,44 @@ public struct ParameterView: View {
         }
     }
 
-    // Any manifest `number` extraControls (if future engines declare sliders)
+    // Manifest `number` extraControls (sampling and other engine-specific values), folded away
+    // under Advanced so engines with many of them keep the panel compact.
     @ViewBuilder
     private var numericExtrasRow: some View {
         let numeric = (vm.engineSpec?.extraControls ?? []).filter { $0.type == "number" }
         if !numeric.isEmpty {
-            HStack(alignment: .top, spacing: 14) {
-                ForEach(numeric, id: \.name) { control in
-                    if let lo = control.min, let hi = control.max, lo < hi {
-                        let binding = Binding<Double>(
-                            get: { (vm.extraOptions[control.name] ?? control.default)?.number ?? lo },
-                            set: { vm.extraOptions[control.name] = .number($0) }
-                        )
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text(control.label)
-                                    .font(Theme.small)
-                                    .foregroundColor(Theme.fgDark)
-                                Spacer()
-                                Text(String(format: "%g", binding.wrappedValue))
-                                    .font(Theme.monoBody)
-                                    .foregroundColor(Theme.cyan)
+            DisclosureGroup(isExpanded: $showAdvancedControls) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14, alignment: .top)],
+                          alignment: .leading, spacing: 8) {
+                    ForEach(numeric, id: \.name) { control in
+                        if let lo = control.min, let hi = control.max, lo < hi {
+                            let binding = Binding<Double>(
+                                get: { (vm.extraOptions[control.name] ?? control.default)?.number ?? lo },
+                                set: { vm.extraOptions[control.name] = .number($0) }
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(control.label)
+                                        .font(Theme.small)
+                                        .foregroundColor(Theme.fgDark)
+                                    Spacer()
+                                    Text(String(format: "%g", binding.wrappedValue))
+                                        .font(Theme.monoBody)
+                                        .foregroundColor(Theme.cyan)
+                                }
+                                Slider(value: binding, in: lo...hi, step: control.step ?? (hi - lo) / 100)
+                                    .tint(Theme.cyan)
+                                    .controlSize(.small)
                             }
-                            Slider(value: binding, in: lo...hi, step: control.step ?? (hi - lo) / 100)
-                                .tint(Theme.cyan)
-                                .controlSize(.small)
+                            .frame(maxWidth: .infinity)
                         }
-                        .frame(maxWidth: .infinity)
                     }
                 }
+                .padding(.top, 4)
+            } label: {
+                Text("ADVANCED · \(numeric.count)")
+                    .font(Theme.smallBold)
+                    .foregroundColor(Theme.comment)
             }
         }
     }
@@ -290,11 +308,17 @@ public struct ParameterView: View {
                 .help("Symbolic ABC planning mode before acoustic synthesis")
             }
 
-            // 2. Engine choice controls (`ode_method`, `preview_limit`, etc.)
+            // 2. Engine choice controls (`ode_method`, `preview_limit`, `keyscale`, `timesignature`, etc.)
             ForEach((vm.engineSpec?.extraControls ?? []).filter { $0.type == "choice" }, id: \.name) { control in
                 if let values = control.values {
                     let current = (vm.extraOptions[control.name] ?? control.default)?.text ?? values.first ?? ""
-                    pillMenu(prefix: shortControlLabel(control), value: displayChoice(control.name, current)) {
+                    let isMusicalHighlight = (control.name == "keyscale" || control.name == "timesignature") && current != "auto"
+                    pillMenu(
+                        prefix: shortControlLabel(control),
+                        value: displayChoice(control.name, current),
+                        accent: isMusicalHighlight ? Theme.cyan : Theme.fg,
+                        highlighted: isMusicalHighlight
+                    ) {
                         ForEach(values, id: \.self) { choice in
                             Button {
                                 vm.extraOptions[control.name] = .text(choice)
@@ -310,6 +334,34 @@ public struct ParameterView: View {
                     }
                     .help(controlHelp(control.name, fallback: control.label))
                 }
+            }
+
+            // 2b. Dedicated BPM pill when the engine exposes a `bpm` control (e.g. ACE Music)
+            if let bpmCtrl = vm.engineSpec?.control("bpm") {
+                let currentBpm = Int(((vm.extraOptions["bpm"] ?? bpmCtrl.default)?.number ?? 0).rounded())
+                pillMenu(
+                    prefix: "BPM",
+                    value: currentBpm > 0 ? "\(currentBpm)" : "Auto",
+                    accent: currentBpm > 0 ? Theme.cyan : Theme.fg,
+                    highlighted: currentBpm > 0
+                ) {
+                    Button {
+                        vm.extraOptions["bpm"] = .number(0)
+                    } label: {
+                        if currentBpm == 0 { Label("Auto (Plan)", systemImage: "checkmark") }
+                        else { Text("Auto (Plan)") }
+                    }
+                    Divider()
+                    ForEach([60, 70, 80, 90, 100, 110, 118, 124, 128, 134, 140, 150, 174], id: \.self) { tempo in
+                        Button {
+                            vm.extraOptions["bpm"] = .number(Double(tempo))
+                        } label: {
+                            if currentBpm == tempo { Label("\(tempo) BPM", systemImage: "checkmark") }
+                            else { Text("\(tempo) BPM") }
+                        }
+                    }
+                }
+                .help("Target tempo for the plan (Auto lets the model choose; fine-tune any BPM in Advanced)")
             }
 
             // 3. Seed (lockable pill)
@@ -404,65 +456,78 @@ public struct ParameterView: View {
         prefix: String?,
         value: String,
         accent: Color = Theme.fg,
+        highlighted: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        Menu {
-            content()
-        } label: {
-            HStack(spacing: 4) {
-                if let prefix {
-                    Text(prefix)
-                        .font(Theme.small)
-                        .foregroundColor(Theme.comment)
-                }
-                Text(value)
-                    .font(Theme.smallMedium)
-                    .foregroundColor(accent)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+        HStack(spacing: 4) {
+            if let prefix {
+                Text(prefix)
+                    .font(Theme.small)
                     .foregroundColor(Theme.comment)
             }
-            .padding(.horizontal, 7)
-            .frame(height: 22)
-            .background(Theme.bgDark)
-            .cornerRadius(5)
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
-            .contentShape(Rectangle())
+            Text(value)
+                .font(Theme.smallMedium)
+                .foregroundColor(accent)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundColor(Theme.comment)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .padding(.horizontal, 7)
+        .frame(height: 22)
+        .background(Theme.bgDark)
+        .cornerRadius(5)
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .stroke(highlighted ? accent.opacity(0.55) : Theme.border, lineWidth: 1)
+        )
         .fixedSize()
+        .overlay {
+            // Transparent native menu covering the exact pill bounds so macOS never
+            // strips custom pill backgrounds or multi-text labels.
+            Menu {
+                content()
+            } label: {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .opacity(0.02)
+        }
     }
 
     @ViewBuilder
     private func stepsSlider(_ spec: EngineSpec) -> some View {
         if let control = spec.control("steps"), let rawLo = control.min, let rawHi = control.max {
-            let lo = rawLo + rawLo.truncatingRemainder(dividingBy: 2)
-            let hi = rawHi - rawHi.truncatingRemainder(dividingBy: 2)
+            let increment = max(control.step ?? 2, 1)
+            let lo = (rawLo / increment).rounded(.up) * increment
+            let hi = (rawHi / increment).rounded(.down) * increment
             let marks: [(name: String, steps: Double)] = spec.presetNames.compactMap { name in
                 guard let steps = spec.settings(forPreset: name)["steps"]?.number else { return nil }
                 return (name, steps)
             }
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Slider(value: Binding(
                     get: { Double(vm.steps) },
-                    set: { vm.steps = Int(($0 / 2).rounded()) * 2 }
-                ), in: lo...hi, step: 2)
+                    set: { vm.steps = Int(($0 / increment).rounded() * increment) }
+                ), in: lo...hi, step: increment)
                 .tint(Theme.purple)
                 .controlSize(.small)
                 if marks.count > 1, hi > lo {
-                    GeometryReader { geo in
+                    HStack(spacing: 6) {
                         ForEach(marks, id: \.name) { mark in
                             Button(mark.name.capitalized) { vm.applyPreset(mark.name) }
                                 .buttonStyle(.plain)
-                                .font(.system(size: 10))
-                                .foregroundColor(Double(vm.steps) == mark.steps ? Theme.purple : Theme.comment)
-                                .position(x: min(max(geo.size.width * (mark.steps - lo) / (hi - lo), 20),
-                                                 geo.size.width - 20), y: 6)
+                                .font(.system(size: 10, weight: vm.activePreset == mark.name ? .semibold : .regular))
+                                .foregroundColor(vm.activePreset == mark.name ? Theme.purple : Theme.comment)
+                                .lineLimit(1)
+                            if mark.name != marks.last?.name {
+                                Spacer(minLength: 4)
+                            }
                         }
                     }
-                    .frame(height: 12)
+                    .frame(height: 13)
                 }
             }
         }
@@ -511,6 +576,15 @@ public struct ParameterView: View {
         switch controlName {
         case "ode_method": return "Acoustic flow-matching ODE solver: Euler runs twice as fast per step as Midpoint"
         case "preview_limit": return "Optional semantic length ceiling for quick song previews"
+        case "length": return "Target: aim for the Duration. Auto: the plan picks the length from the lyrics, up to the Duration"
+        case "keyscale", "timesignature": return "Auto lets the plan choose; any other value is written into the plan"
+        case "sampler": return "DiT solver: AB3 with 15 steps is the evaluated recipe"
+        case "loop_depth": return "Passes through the language model's recurrent block: 2 is the default, 3 scores slightly higher, 1 is fastest"
+        case "render": return "Streamed renders while the song is written; whole song renders once after the last music token"
+        case "redo": return "Frames recomputed at each 30.72 s window seam"
+        case "score_batch": return "Bars written per score update"
+        case "memory": return "Staged unloads the language model before the audio models start, for small-memory Macs (no streaming)"
+        case "draft_text", "draft_music": return "Draft model proposals per round; 0 turns drafting off, auto uses the measured default"
         default: return fallback
         }
     }

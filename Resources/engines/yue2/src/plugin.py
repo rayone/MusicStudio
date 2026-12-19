@@ -28,8 +28,8 @@ import music_lora  # noqa: E402
 import plugin_rpc as rpc  # noqa: E402
 
 VAE_REPO = "m-a-p/YuE2-Vae"
-# Cap the ABC planner so CoT never runs away to the 4096-token ceiling and bloats Step 2's prefix.
-ABC_MAX_TOKENS = {"full": 1200, "melody": 800}
+# Cap the ABC planner: 1200 stopped near 90 s and 4000 overran the 360 s render limit; 3200 targets ~4-5 min.
+ABC_MAX_TOKENS = {"full": 3200, "melody": 2200}
 # Semantic frames run at 48000 / 1920 = 25 Hz.
 PREVIEW_LIMIT_FRAMES = {"60s": 1500, "120s": 3000, "180s": 4500}
 
