@@ -4,6 +4,16 @@ Everything MusicStudio does to audio runs through one Python script, `studio.py`
 
 For the app itself see the [User Guide](USER_GUIDE.md). For errors see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
+## Headless Setup (Fresh Mac)
+
+On a brand-new Apple Silicon Mac (macOS 14+), you can bootstrap MusicStudio completely from the terminal without opening the GUI app:
+
+```sh
+./setup.command --engine auto --plugins songbench,coverartgen
+```
+
+`./setup.command` uses the repo's vendored `./bin/uv` to create `~/.MusicStudio/venv` (Python 3.14.7), initialize `studio.db`, install the chosen music engine(s) (`auto`, `all`, `acemusic`, `minimax-music3`, `yue2`) and download pinned HuggingFace weights, and install/set up requested plugins (`songbench`, `coverartgen`). Pass `--dry-run` to preview planned actions or `--build-app` to also compile `/Applications/MusicStudio.app`.
+
 ## Running it
 
 Use the Python environment that first-run setup created, so all dependencies (MLX, mlx-audio, the YuE2 `lyra` engine, pedalboard, librosa) are available:
@@ -165,6 +175,7 @@ studio.py generate [--model ID] [--title TEXT] [--caption TEXT | --style TEXT] [
                    [--duration SEC] [--steps N] [--guidance X | --cfg-scale X]
                    [--seed N] [--count N] [--format wav|mp3|m4a|flac]
                    [--cot full|melody|off] [--abc-file PATH]
+                   [--bpm N] [--keyscale TEXT] [--timesignature TEXT] [--option KEY=VALUE ...]
                    [--plugins none|all|songbench,coverartgen] [--songbench] [--cover-art]
                    [--cover-size PX]
 ```
@@ -185,6 +196,10 @@ studio.py generate [--model ID] [--title TEXT] [--caption TEXT | --style TEXT] [
 | `--format` | `mp3` | Delivered format. |
 | `--cot` | `full` | YuE2 / ACE planning mode. Ignored by MiniMax. |
 | `--abc-file` | | ACE / YuE2: an ABC score to plan around (use with `--cot full` or `melody`). Ignored if the file doesn't exist. |
+| `--bpm` | | Explicit tempo in BPM for engines declaring a `bpm` control (ACE Music). |
+| `--keyscale` | | Explicit key and scale (e.g. `F minor`, `Eb major`; ASCII flats are normalized to `♭`) for ACE Music. |
+| `--timesignature` | | Explicit meter (e.g. `4/4`, `3/4`, `6/8`) for ACE Music. |
+| `--option` | | Repeatable `KEY=VALUE` for any engine control in `plugin.json` (e.g. `--option sampler=ab3 --option loop_depth=2 --option time_wish_sec=180`). |
 | `--plugins` | `none` | Post-processing plugins to run after audio finishes: `none`, `all`, or comma-separated IDs (`songbench,coverartgen`; aliases `cover-art`, `soundbench` also accepted). |
 | `--songbench` | off | Shorthand to enable SongBench scoring after audio generation. |
 | `--cover-art` | off | Shorthand to enable CoverArtGen artwork embedding after audio generation. |

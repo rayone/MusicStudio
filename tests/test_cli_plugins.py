@@ -12,6 +12,7 @@ RESOURCES = Path(__file__).resolve().parent.parent / "Resources"
 SDK = RESOURCES / "plugins" / "sdk"
 sys.path.insert(0, str(RESOURCES))
 
+import bootstrap  # noqa: E402
 import engine_runner  # noqa: E402
 import plugin_client  # noqa: E402
 
@@ -294,6 +295,34 @@ class CliPluginsAndBatchingTests(unittest.TestCase):
             ace_unload_idx = next(i for i, e in enumerate(entries) if e["plugin"] == "acemusic" and e["event"] == "unload")
             yue_load_idx = next(i for i, e in enumerate(entries) if e["plugin"] == "yue2" and e["event"] == "load")
             self.assertLess(ace_unload_idx, yue_load_idx)
+
+    def test_bootstrap_auto_selects_model_by_ram_and_resolves_plugins(self):
+        engines = bootstrap.load_bundled_engines(RESOURCES / "engines")
+        plugins = bootstrap.load_bundled_plugins(RESOURCES / "plugins")
+
+        self.assertEqual(bootstrap.auto_select_model(64.0, engines)[1]["id"], "acemusic:ACE-Music-V1-Flash-bf16")
+        self.assertEqual(bootstrap.auto_select_model(32.0, engines)[1]["id"], "minimax_music3:MiniMax-Music3-mxfp8")
+        self.assertEqual(bootstrap.auto_select_model(24.0, engines)[1]["id"], "yue2:YuE2-3B-8bit")
+        self.assertEqual(bootstrap.auto_select_model(16.0, engines)[1]["id"], "minimax_music3:MiniMax-Music3-4bit")
+
+        # Explicit model overrides auto
+        targets = bootstrap.resolve_engine_targets(
+            engine_spec="auto",
+            model_ids=["yue2:YuE2-3B-bf16"],
+            ram_gb=64.0,
+            engines=engines,
+        )
+        self.assertEqual([(e, v["id"]) for e, v in targets], [("yue2", "yue2:YuE2-3B-bf16")])
+
+        # Plugin alias and shorthand resolution
+        self.assertEqual(
+            bootstrap.resolve_plugin_targets(plugins_spec="cover-art,soundbench", songbench=False, cover_art=False, plugins=plugins),
+            ["coverartgen", "songbench"],
+        )
+        self.assertEqual(
+            bootstrap.resolve_plugin_targets(plugins_spec="none", songbench=False, cover_art=True, plugins=plugins),
+            ["coverartgen"],
+        )
 
 
 if __name__ == "__main__":

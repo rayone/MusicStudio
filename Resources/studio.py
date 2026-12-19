@@ -3293,6 +3293,41 @@ def cmd_generate(args: argparse.Namespace) -> int:
     seed_models(con)
 
     wpath, mid, fam = resolve_model(con, args.model or default_model_id())
+    found = engine_for(mid) or (engine_for(fam) if fam else None)
+    controls = engine_controls(found[1]) if found else {}
+
+    extra_options: dict[str, Any] = {}
+    for raw_opt in (getattr(args, "option", None) or []):
+        if "=" not in raw_opt:
+            raise ValueError(f"Invalid --option '{raw_opt}': expected KEY=VALUE")
+        k, v = raw_opt.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        ctrl = controls.get(k)
+        if ctrl and ctrl.get("type") == "number":
+            step = ctrl.get("step")
+            extra_options[k] = int(round(float(v))) if (step == 1 or isinstance(ctrl.get("default"), int)) else float(v)
+        else:
+            extra_options[k] = v
+
+    if getattr(args, "bpm", None) is not None:
+        extra_options["bpm"] = int(args.bpm)
+    if getattr(args, "keyscale", None):
+        ks = str(args.keyscale).strip()
+        # Normalize ASCII flats (e.g. "Eb minor" -> "E♭ minor") to match ACE Music manifest choices.
+        if ks.lower() != "auto":
+            parts = ks.split()
+            if len(parts) >= 2:
+                root = parts[0]
+                if len(root) == 2 and root[1] == "b":
+                    root = root[0].upper() + "\u266d"
+                ks = f"{root} {parts[1].lower()}"
+        extra_options["keyscale"] = ks
+    if getattr(args, "timesignature", None):
+        ts = str(args.timesignature).strip()
+        ts_map = {"2/4": "2", "3/4": "3", "4/4": "4", "6/8": "6"}
+        extra_options["timesignature"] = ts_map.get(ts, ts)
+
     strengths = {}
     for item in args.lora_strength:
         try:
@@ -3341,6 +3376,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
                     family=fam,
                     cot=args.cot,
                     abc_file=args.abc_file,
+                    extra_options=extra_options or None,
                     index=idx + 1,
                     total=count,
                     title=args.title,
@@ -4290,6 +4326,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--format", default="mp3", choices=["wav", "mp3", "m4a", "flac"])
     p_gen.add_argument("--cot", default="full", choices=["full", "melody", "off"])
     p_gen.add_argument("--abc-file", default=None)
+    p_gen.add_argument("--bpm", type=int, default=None, help="Explicit tempo in BPM (engines with a bpm control, e.g. ACE Music)")
+    p_gen.add_argument("--keyscale", default=None, help="Explicit key & scale, e.g. 'F minor' or 'Eb major' (ACE Music)")
+    p_gen.add_argument("--timesignature", default=None, help="Explicit meter, e.g. '4/4', '3/4', '6/8' (ACE Music)")
+    p_gen.add_argument("--option", action="append", default=[], metavar="KEY=VALUE",
+                       help="Engine-specific control option (repeatable, e.g. --option sampler=ab3 --option loop_depth=2)")
     p_gen.add_argument("--lora")
     p_gen.add_argument("--lora-strength", action="append", default=[], metavar="STAGE=VALUE")
     p_gen.add_argument("--plugins", default="none",

@@ -85,6 +85,16 @@ cd MusicStudio
 
 `./build.command --release` produces a distributable zip in `dist/`. Signing and notarization are covered in [docs/BUILDING.md](docs/BUILDING.md).
 
+### Option C: headless CLI / AI agent setup (brand-new Mac)
+
+```bash
+git clone https://github.com/rayone/MusicStudio.git
+cd MusicStudio
+./setup.command --engine auto --plugins all   # installs venv, best model for your RAM, and plugins
+```
+
+See [AGENTS.md](AGENTS.md) and [docs/CLI.md](docs/CLI.md) for headless generation and staged plugin batching.
+
 ## Your first song in 60 seconds
 
 1. **Pick a model** from the header dropdown. If you're unsure, start with YuE2-3B 8bit on 24 GB Macs or MiniMax mxfp8 on 32 GB+.
